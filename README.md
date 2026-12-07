@@ -17,6 +17,35 @@ The project starts as a small, dependency-light core around:
 
 SPB-specific endpoints, credentials, business fixtures, and live scenarios belong in a separate consumer repository.
 
+## Manual Contract Overrides
+
+This is APIFlow's out-of-jail feature: OpenAPI drives validation by default, but the test author keeps final control when the published contract is wrong.
+
+A scenario can declare a narrow, step-local correction for one exact response path:
+
+```yaml
+contract:
+  response:
+    overrides:
+      - path: $.insuree.address.line2
+        types: [string, "null"]
+        reason: The API returns null when the second address line is absent
+```
+
+This means: validate the response normally, but accept `null` at `$.insuree.address.line2` for this step because the source contract says only `string` and the live API proves otherwise.
+
+The escape hatch is deliberately controlled:
+
+- it affects one step and one JSON path only;
+- every allowed runtime type must be listed explicitly;
+- a human-readable reason is mandatory;
+- undeclared paths and types still fail;
+- status, headers, operation matching, request schemas, and the rest of the response schema still validate;
+- applied overrides are recorded in JSON and JUnit reports;
+- the source OpenAPI document is never modified.
+
+This lets tests continue to expose real implementation behavior while preserving evidence of the contract defect until the specification or service is fixed.
+
 ## Status
 
 Project commands:
@@ -131,19 +160,6 @@ cleanup:
     expect:
       status: 204
 ```
-
-A scenario can correct one known OpenAPI defect without changing or disabling the source contract:
-
-```yaml
-contract:
-  response:
-    overrides:
-      - path: $.insuree.address.line2
-        types: [string, "null"]
-        reason: PP returns null for an address without a second line
-```
-
-The override is step-local, must include a reason, and only applies when the runtime type at the exact path is listed. Other schema failures and every status/header assertion still run normally. Applied overrides are included in JSON and JUnit reports.
 
 Cleanup runs in reverse declaration order. Policies are:
 
