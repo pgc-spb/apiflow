@@ -12,9 +12,9 @@ import (
 	"strconv"
 	"strings"
 
-	apiflowopenapi "github.com/spb-eu/apiflow/internal/openapi"
-	"github.com/spb-eu/apiflow/internal/profile"
-	"github.com/spb-eu/apiflow/internal/runner"
+	apiflowopenapi "github.com/pgc-spb/apiflow/internal/openapi"
+	"github.com/pgc-spb/apiflow/internal/profile"
+	"github.com/pgc-spb/apiflow/internal/runner"
 	"gopkg.in/yaml.v3"
 )
 

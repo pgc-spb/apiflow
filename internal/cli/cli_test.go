@@ -264,6 +264,98 @@ func TestRunSyncWritesFixturesAndCheckDetectsStaleFile(t *testing.T) {
 	}
 }
 
+func TestRunProjectCheckValidatesProfilesAndScenariosOffline(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	writeConsumerProject(t, root)
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"check"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	for _, expected := range []string{"orders-rec", "orders-local", "workflow.yaml"} {
+		if !strings.Contains(stdout.String(), expected) {
+			t.Fatalf("stdout missing %q: %s", expected, stdout.String())
+		}
+	}
+}
+
+func TestRunProjectTestDiscoversScenarioAndAutomaticReports(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
+		case "/openapi.json":
+			fmt.Fprint(writer, liveDocument)
+		case "/api/v1/resources/123":
+			writer.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(writer, `{"id":"123","state":"ready"}`)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	t.Chdir(root)
+	writeConsumerProject(t, root)
+	profilePath := filepath.Join(root, "apiflow", "profiles", "orders-rec.yaml")
+	writeTestProfile(t, profilePath, server.URL)
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"test", "orders", "--env", "rec"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	for _, name := range []string{"workflow.json", "workflow.junit.xml"} {
+		path := filepath.Join(root, "artifacts", "orders", "rec", name)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("report %s: %v", path, err)
+		}
+	}
+	if !strings.Contains(stdout.String(), "resource-smoke: ok") {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "artifacts", "orders", "rec", "local-workflow.json")); !os.IsNotExist(err) {
+		t.Fatalf("scenario from another environment was executed: %v", err)
+	}
+}
+
+func TestRunProjectSyncUsesAutomaticOutputAndCheck(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
+		case "/openapi.json":
+			fmt.Fprint(writer, fixtureDocument)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	t.Chdir(root)
+	writeConsumerProject(t, root)
+	profilePath := filepath.Join(root, "apiflow", "profiles", "orders-rec.yaml")
+	writeTestProfile(t, profilePath, server.URL)
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"sync", "orders", "--env", "rec"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync exit = %d, stderr = %s", code, stderr.String())
+	}
+	fixturePath := filepath.Join(root, "generated", "orders-rec.yaml")
+	if _, err := os.Stat(fixturePath); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"sync", "orders", "--env", "rec", "--check"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("check exit = %d, stderr = %s", code, stderr.String())
+	}
+}
+
 func TestRunDoesNotExposeClientSecretOnFailure(t *testing.T) {
 	profilePath := writeFile(t, "profile.yaml", `
 name: invalid
@@ -287,6 +379,86 @@ cleanup:
 	}
 	if strings.Contains(stderr.String(), "do-not-print") || strings.Contains(stdout.String(), "do-not-print") {
 		t.Fatalf("secret leaked: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func writeConsumerProject(t *testing.T, root string) {
+	t.Helper()
+	writeRootFile(t, root, "apiflow.yaml", `
+version: 1
+artifacts: artifacts
+projects:
+  orders:
+    profiles: apiflow/profiles/orders-{env}.yaml
+    scenarios: apiflow/scenarios/orders
+    fixtures: generated/orders-{env}.yaml
+`)
+	writeRootFile(t, root, "apiflow/profiles/orders-rec.yaml", `
+name: orders-rec
+api: {base_url: http://127.0.0.1:1/api/v1, openapi_url: http://127.0.0.1:1/openapi.json}
+auth:
+  type: oauth2-client-credentials
+  token_url: http://127.0.0.1:1/token
+  client_id: ${ORDERS_CLIENT_ID}
+  client_secret: ${ORDERS_CLIENT_SECRET}
+cleanup: {default: never}
+`)
+	writeRootFile(t, root, "apiflow/profiles/orders-local.yaml", `
+name: orders-local
+api: {base_url: http://127.0.0.1:1/api/v1, openapi_url: http://127.0.0.1:1/openapi.json}
+auth:
+  type: oauth2-client-credentials
+  token_url: http://127.0.0.1:1/token
+  client_id: ${ORDERS_CLIENT_ID}
+  client_secret: ${ORDERS_CLIENT_SECRET}
+cleanup: {default: never}
+`)
+	writeRootFile(t, root, "apiflow/scenarios/orders/workflow.yaml", `
+name: resource-smoke
+profile: orders-rec
+steps:
+  - name: read-resource
+    operation_id: getResource
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+`)
+	writeRootFile(t, root, "apiflow/scenarios/orders/local-workflow.yaml", `
+name: local-resource-smoke
+profile: orders-local
+steps:
+  - name: read-resource
+    operation_id: getResource
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+`)
+}
+
+func writeTestProfile(t *testing.T, path, serverURL string) {
+	t.Helper()
+	content := fmt.Sprintf(`
+name: orders-rec
+api: {base_url: %s/api/v1, openapi_url: %s/openapi.json}
+auth:
+  type: oauth2-client-credentials
+  token_url: %s/token
+  client_id: client
+  client_secret: secret
+http: {request_timeout: 5s}
+cleanup: {default: never}
+`, serverURL, serverURL, serverURL)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile profile: %v", err)
+	}
+}
+
+func writeRootFile(t *testing.T, root, relativePath, content string) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(relativePath))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
 	}
 }
 

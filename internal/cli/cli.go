@@ -15,12 +15,13 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/spb-eu/apiflow/internal/auth"
-	apiflowopenapi "github.com/spb-eu/apiflow/internal/openapi"
-	"github.com/spb-eu/apiflow/internal/profile"
-	reporting "github.com/spb-eu/apiflow/internal/report"
-	"github.com/spb-eu/apiflow/internal/runner"
-	"github.com/spb-eu/apiflow/internal/scenario"
+	"github.com/pgc-spb/apiflow/internal/auth"
+	apiflowopenapi "github.com/pgc-spb/apiflow/internal/openapi"
+	"github.com/pgc-spb/apiflow/internal/profile"
+	"github.com/pgc-spb/apiflow/internal/project"
+	reporting "github.com/pgc-spb/apiflow/internal/report"
+	"github.com/pgc-spb/apiflow/internal/runner"
+	"github.com/pgc-spb/apiflow/internal/scenario"
 )
 
 // Run executes an apiflow command and returns a process exit code.
@@ -38,6 +39,10 @@ func Run(arguments []string, stdout, stderr io.Writer) int {
 		err = runInspect(arguments[1:], stdout, stderr)
 	case "run":
 		err = runScenario(arguments[1:], stdout, stderr)
+	case "test":
+		err = runProjectTest(arguments[1:], stdout, stderr)
+	case "check":
+		err = runProjectCheck(arguments[1:], stdout, stderr)
 	case "sync":
 		err = runSync(arguments[1:], stdout, stderr)
 	case "help", "--help", "-h":
@@ -57,6 +62,223 @@ func Run(arguments []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func runProjectCheck(arguments []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("check", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	configPath := flags.String("config", "apiflow.yaml", "project config path")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("check does not accept positional arguments")
+	}
+
+	configuration, err := project.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	for _, projectName := range configuration.ProjectNames() {
+		profiles, err := configuration.ProfileFiles(projectName)
+		if err != nil {
+			return err
+		}
+		for _, profilePath := range profiles {
+			value, err := loadProfileForCheck(profilePath)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "profile valid: %s (%s)\n", value.Name, filepath.Base(profilePath))
+		}
+
+		resolved, err := configuration.Resolve(projectName, "check")
+		if err != nil {
+			return err
+		}
+		scenarios, err := resolved.ScenarioFiles()
+		if err != nil {
+			return err
+		}
+		for _, scenarioPath := range scenarios {
+			file, err := os.Open(scenarioPath)
+			if err != nil {
+				return errors.New("open scenario failed")
+			}
+			workflow, parseErr := scenario.Parse(file)
+			closeErr := file.Close()
+			if parseErr != nil {
+				return parseErr
+			}
+			if closeErr != nil {
+				return errors.New("close scenario failed")
+			}
+			fmt.Fprintf(stdout, "scenario valid: %s (%s)\n", workflow.Name, filepath.Base(scenarioPath))
+		}
+	}
+	fmt.Fprintln(stdout, "project config is valid")
+	return nil
+}
+
+func runProjectTest(arguments []string, stdout, stderr io.Writer) error {
+	projectName, remaining, err := consumeProjectName(arguments, "test")
+	if err != nil {
+		return err
+	}
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	configPath := flags.String("config", "apiflow.yaml", "project config path")
+	environment := flags.String("env", "", "environment name")
+	scenarioFilter := flags.String("scenario", "", "scenario file name or stem")
+	if err := flags.Parse(remaining); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("test accepts one project name")
+	}
+	configuration, err := project.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	resolved, err := configuration.Resolve(projectName, *environment)
+	if err != nil {
+		return err
+	}
+	scenarios, err := resolved.ScenarioFiles()
+	if err != nil {
+		return err
+	}
+	if *scenarioFilter != "" {
+		scenarios = filterScenarioFiles(scenarios, *scenarioFilter)
+		if len(scenarios) == 0 {
+			return fmt.Errorf("scenario %q was not found", *scenarioFilter)
+		}
+	}
+	selectedProfile, err := profile.LoadFile(resolved.Profile)
+	if err != nil {
+		return err
+	}
+	matchingScenarios := make([]string, 0, len(scenarios))
+	for _, scenarioPath := range scenarios {
+		workflow, err := parseScenarioFile(scenarioPath)
+		if err != nil {
+			return err
+		}
+		if workflow.Profile == selectedProfile.Name {
+			matchingScenarios = append(matchingScenarios, scenarioPath)
+		}
+	}
+	if len(matchingScenarios) == 0 {
+		return fmt.Errorf("no scenarios for profile %q", selectedProfile.Name)
+	}
+	scenarios = matchingScenarios
+	if err := os.MkdirAll(resolved.Artifacts, 0o700); err != nil {
+		return errors.New("create artifact directory failed")
+	}
+
+	for _, scenarioPath := range scenarios {
+		stem := strings.TrimSuffix(filepath.Base(scenarioPath), filepath.Ext(scenarioPath))
+		runArguments := []string{
+			"--profile", resolved.Profile,
+			"--scenario", scenarioPath,
+			"--json-report", filepath.Join(resolved.Artifacts, stem+".json"),
+			"--junit-report", filepath.Join(resolved.Artifacts, stem+".junit.xml"),
+		}
+		if err := runScenario(runArguments, stdout, stderr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runProjectSync(arguments []string, stdout, stderr io.Writer) error {
+	projectName, remaining, err := consumeProjectName(arguments, "sync")
+	if err != nil {
+		return err
+	}
+	flags := flag.NewFlagSet("sync", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	configPath := flags.String("config", "apiflow.yaml", "project config path")
+	environment := flags.String("env", "", "environment name")
+	check := flags.Bool("check", false, "fail when generated fixtures are out of date")
+	if err := flags.Parse(remaining); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("sync accepts one project name")
+	}
+	configuration, err := project.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	resolved, err := configuration.Resolve(projectName, *environment)
+	if err != nil {
+		return err
+	}
+	if resolved.Fixtures == "" {
+		return fmt.Errorf("project %q does not configure fixtures", projectName)
+	}
+	runArguments := []string{"--profile", resolved.Profile, "--output", resolved.Fixtures}
+	if *check {
+		runArguments = append(runArguments, "--check")
+	}
+	return runSync(runArguments, stdout, stderr)
+}
+
+func consumeProjectName(arguments []string, command string) (string, []string, error) {
+	if len(arguments) == 0 || strings.HasPrefix(arguments[0], "-") {
+		return "", nil, fmt.Errorf("%s requires a project name", command)
+	}
+	return arguments[0], arguments[1:], nil
+}
+
+func filterScenarioFiles(paths []string, filter string) []string {
+	filter = strings.TrimSpace(filter)
+	result := make([]string, 0, 1)
+	for _, path := range paths {
+		stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		if filepath.Base(path) == filter || stem == filter {
+			result = append(result, path)
+		}
+	}
+	return result
+}
+
+func loadProfileForCheck(path string) (profile.Profile, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return profile.Profile{}, errors.New("open profile failed")
+	}
+	value, parseErr := profile.Parse(file, func(name string) (string, bool) {
+		if value, ok := os.LookupEnv(name); ok {
+			return value, true
+		}
+		return "offline-check-placeholder", true
+	})
+	closeErr := file.Close()
+	if parseErr != nil {
+		return profile.Profile{}, parseErr
+	}
+	if closeErr != nil {
+		return profile.Profile{}, errors.New("close profile failed")
+	}
+	return value, nil
+}
+
+func parseScenarioFile(path string) (scenario.Scenario, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return scenario.Scenario{}, errors.New("open scenario failed")
+	}
+	workflow, parseErr := scenario.Parse(file)
+	closeErr := file.Close()
+	if parseErr != nil {
+		return scenario.Scenario{}, parseErr
+	}
+	if closeErr != nil {
+		return scenario.Scenario{}, errors.New("close scenario failed")
+	}
+	return workflow, nil
 }
 
 func runValidate(arguments []string, stdout, stderr io.Writer) error {
@@ -107,6 +329,9 @@ func runInspect(arguments []string, stdout, stderr io.Writer) error {
 }
 
 func runSync(arguments []string, stdout, stderr io.Writer) error {
+	if len(arguments) > 0 && !strings.HasPrefix(arguments[0], "-") {
+		return runProjectSync(arguments, stdout, stderr)
+	}
 	flags := flag.NewFlagSet("sync", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	profilePath := flags.String("profile", "", "profile YAML path")
@@ -340,7 +565,11 @@ func newTokenProvider(value profile.Profile, httpClient *http.Client) *auth.Clie
 func usage(writer io.Writer) {
 	fmt.Fprintln(writer, "Usage: apiflow <command> [options]")
 	fmt.Fprintln(writer, strings.Join([]string{
-		"Commands:",
+		"Project commands:",
+		"  check",
+		"  test     <project> --env <environment> [--scenario <file-or-stem>]",
+		"  sync     <project> --env <environment> [--check]",
+		"Low-level commands:",
 		"  validate --profile <path>",
 		"  inspect  --profile <path>",
 		"  run      --profile <path> --scenario <path> [--cleanup <policy>]",

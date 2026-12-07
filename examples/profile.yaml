@@ -5,8 +5,8 @@ api:
 auth:
   type: oauth2-client-credentials
   token_url: https://identity.example.test/token
-  client_id: ${APIFLOW_CLIENT_ID}
-  client_secret: ${APIFLOW_CLIENT_SECRET}
+  client_id: ${ORDERS_CLIENT_ID}
+  client_secret: ${ORDERS_CLIENT_SECRET}
   scopes:
     - api:read
   refresh_skew: 1m

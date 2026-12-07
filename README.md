@@ -19,34 +19,58 @@ SPB-specific endpoints, credentials, business fixtures, and live scenarios belon
 
 ## Status
 
-The current executable supports:
+Project commands:
+
+```text
+apiflow check
+apiflow test <project> --env <environment>
+apiflow sync <project> --env <environment> --check
+```
+
+Low-level commands remain available when debugging a single file:
 
 ```text
 apiflow validate --profile <path>
 apiflow inspect  --profile <path>
-apiflow run      --profile <path> --scenario <path> [--cleanup <policy>]
+apiflow run      --profile <path> --scenario <path>
 apiflow sync     --profile <path> --output <path> [--check]
 ```
 
-`inspect` and `run` always fetch the OpenAPI document from the profile URL. Pull-request validation should never call `inspect` or `run` against a live API.
+`check` is offline. `test` discovers scenarios for the selected profile and writes reports below `artifacts/<project>/<environment>/`.
 
-## Quick start
+## Install
 
 ```powershell
-$env:APIFLOW_CLIENT_ID = "your-client-id"
-$env:APIFLOW_CLIENT_SECRET = "your-client-secret"
-
-go run ./cmd/apiflow validate --profile examples/profile.yaml
-go run ./cmd/apiflow inspect --profile examples/profile.yaml
-go run ./cmd/apiflow run --profile examples/profile.yaml --scenario examples/workflow.yaml `
-  --json-report artifacts/report.json `
-  --junit-report artifacts/junit.xml
-
-go run ./cmd/apiflow sync --profile examples/profile.yaml `
-  --output generated/example.fixtures.yaml
-go run ./cmd/apiflow sync --profile examples/profile.yaml `
-  --output generated/example.fixtures.yaml --check
+go install github.com/pgc-spb/apiflow/cmd/apiflow@latest
+apiflow version
 ```
+
+## Project configuration
+
+Create `apiflow.yaml` at the consumer repository root:
+
+```yaml
+version: 1
+artifacts: artifacts
+projects:
+  orders:
+    profiles: apiflow/profiles/orders-{env}.yaml
+    scenarios: apiflow/scenarios/orders
+    fixtures: apiflow/generated/orders-{env}.yaml
+```
+
+Then run:
+
+```powershell
+$env:ORDERS_CLIENT_ID = "target-api-client-id"
+$env:ORDERS_CLIENT_SECRET = "target-api-client-secret"
+
+apiflow check
+apiflow test orders --env rec
+apiflow sync orders --env rec --check
+```
+
+Project profiles are selected by replacing `{env}`. Scenarios are selected by their declared `profile`, so one scenario directory can contain workflows for several environments. JSON and JUnit report names are derived from each scenario filename.
 
 Secrets must be supplied through environment variables or a GitHub Environment. Never commit a profile containing a literal client secret.
 
@@ -60,8 +84,8 @@ api:
 auth:
   type: oauth2-client-credentials
   token_url: https://identity.example.test/token
-  client_id: ${APIFLOW_CLIENT_ID}
-  client_secret: ${APIFLOW_CLIENT_SECRET}
+  client_id: ${ORDERS_CLIENT_ID}
+  client_secret: ${ORDERS_CLIENT_SECRET}
   scopes:
     - api:read
   refresh_skew: 1m
@@ -72,7 +96,7 @@ cleanup:
   default: always
 ```
 
-Profiles reject unknown YAML fields and unset environment references before network execution.
+Profiles reject unknown YAML fields and unset environment references before network execution. APIFlow has no SaaS account and needs no APIFlow-specific credentials. Credential variable names are chosen by each API profile, so separate APIs can use separate secrets.
 
 ## Scenario
 

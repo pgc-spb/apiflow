@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/spb-eu/apiflow/internal/cli"
+	"github.com/pgc-spb/apiflow/internal/cli"
 )
 
 func main() {

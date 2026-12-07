@@ -9,6 +9,7 @@ bin/
 dist/
 coverage.out
 *.test
+*.exe
 
 # Editors and OS
 .vscode/

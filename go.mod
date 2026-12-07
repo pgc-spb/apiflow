@@ -1,4 +1,4 @@
-module github.com/spb-eu/apiflow
+module github.com/pgc-spb/apiflow
 
 go 1.26.0
 
