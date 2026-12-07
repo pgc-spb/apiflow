@@ -4,19 +4,21 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"io"
+	"strings"
 )
 
 // Result is the secret-safe machine-readable outcome of one scenario.
 type Result struct {
-	Scenario         string   `json:"scenario"`
-	Profile          string   `json:"profile"`
-	Success          bool     `json:"success"`
-	Error            string   `json:"error,omitempty"`
-	ExecutedSteps    []string `json:"executedSteps"`
-	CleanupSteps     []string `json:"cleanupSteps"`
-	CaptureKeys      []string `json:"captureKeys"`
-	SpecSource       string   `json:"specSource,omitempty"`
-	SpecSourceSHA256 string   `json:"specSourceSha256,omitempty"`
+	Scenario          string   `json:"scenario"`
+	Profile           string   `json:"profile"`
+	Success           bool     `json:"success"`
+	Error             string   `json:"error,omitempty"`
+	ExecutedSteps     []string `json:"executedSteps"`
+	CleanupSteps      []string `json:"cleanupSteps"`
+	CaptureKeys       []string `json:"captureKeys"`
+	ContractOverrides []string `json:"contractOverrides,omitempty"`
+	SpecSource        string   `json:"specSource,omitempty"`
+	SpecSourceSHA256  string   `json:"specSourceSha256,omitempty"`
 }
 
 // WriteJSON writes an indented, secret-safe JSON report.
@@ -41,9 +43,10 @@ type testSuite struct {
 }
 
 type testCase struct {
-	Name      string   `xml:"name,attr"`
-	Classname string   `xml:"classname,attr"`
-	Failure   *failure `xml:"failure,omitempty"`
+	Name              string   `xml:"name,attr"`
+	Classname         string   `xml:"classname,attr"`
+	ContractOverrides string   `xml:"contract-overrides,attr,omitempty"`
+	Failure           *failure `xml:"failure,omitempty"`
 }
 
 type failure struct {
@@ -55,7 +58,11 @@ type failure struct {
 func WriteJUnit(writer io.Writer, result Result) error {
 	cases := make([]testCase, 0, len(result.ExecutedSteps)+len(result.CleanupSteps))
 	for _, step := range result.ExecutedSteps {
-		cases = append(cases, testCase{Name: step, Classname: result.Scenario})
+		cases = append(cases, testCase{
+			Name:              step,
+			Classname:         result.Scenario,
+			ContractOverrides: joinedOverridesForStep(step, result.ContractOverrides),
+		})
 	}
 	for _, step := range result.CleanupSteps {
 		cases = append(cases, testCase{Name: "cleanup/" + step, Classname: result.Scenario})
@@ -85,4 +92,15 @@ func WriteJUnit(writer io.Writer, result Result) error {
 	encoder := xml.NewEncoder(writer)
 	encoder.Indent("", "  ")
 	return encoder.Encode(root)
+}
+
+func joinedOverridesForStep(step string, overrides []string) string {
+	prefix := step + ": "
+	matching := make([]string, 0)
+	for _, override := range overrides {
+		if len(override) >= len(prefix) && override[:len(prefix)] == prefix {
+			matching = append(matching, override[len(prefix):])
+		}
+	}
+	return strings.Join(matching, ",")
 }

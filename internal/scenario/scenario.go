@@ -37,6 +37,24 @@ type Step struct {
 	Expect    Expect            `yaml:"expect"`
 	Capture   map[string]string `yaml:"capture,omitempty"`
 	Operation string            `yaml:"operation_id,omitempty"`
+	Contract  *Contract         `yaml:"contract,omitempty"`
+}
+
+// Contract contains explicit, scenario-local corrections to the external contract.
+type Contract struct {
+	Response ResponseContract `yaml:"response"`
+}
+
+// ResponseContract describes permitted response schema overrides.
+type ResponseContract struct {
+	Overrides []ResponseTypeOverride `yaml:"overrides"`
+}
+
+// ResponseTypeOverride permits declared runtime types at one exact JSON path.
+type ResponseTypeOverride struct {
+	Path   string   `yaml:"path"`
+	Types  []string `yaml:"types"`
+	Reason string   `yaml:"reason"`
 }
 
 // Request is the human-authored portion of an HTTP request.
@@ -54,9 +72,10 @@ type Expect struct {
 
 // Report contains captured values and executed step names.
 type Report struct {
-	Captures        map[string]string
-	Executed        []string
-	CleanupExecuted []string
+	Captures          map[string]string
+	Executed          []string
+	CleanupExecuted   []string
+	ContractOverrides []string
 }
 
 // HTTPClient executes the low-level HTTP operation.
@@ -121,8 +140,9 @@ func (executor *Executor) Run(ctx context.Context, scenario Scenario) (Report, e
 
 	var runErr error
 	for _, step := range scenario.Steps {
-		stepReport, err := executor.executeStep(ctx, step, report.Captures)
+		stepReport, appliedOverrides, err := executor.executeStep(ctx, step, report.Captures)
 		report.Executed = append(report.Executed, stepReport)
+		report.ContractOverrides = append(report.ContractOverrides, appliedOverrides...)
 		if err != nil {
 			runErr = err
 			break
@@ -134,8 +154,9 @@ func (executor *Executor) Run(ctx context.Context, scenario Scenario) (Report, e
 	if shouldCleanup {
 		for position := len(scenario.Cleanup) - 1; position >= 0; position-- {
 			step := scenario.Cleanup[position]
-			stepReport, err := executor.executeStep(ctx, step, report.Captures)
+			stepReport, appliedOverrides, err := executor.executeStep(ctx, step, report.Captures)
 			report.CleanupExecuted = append(report.CleanupExecuted, stepReport)
+			report.ContractOverrides = append(report.ContractOverrides, appliedOverrides...)
 			if err != nil {
 				cleanupErr := fmt.Errorf("cleanup step %q: %w", step.Name, err)
 				if runErr == nil {
@@ -187,31 +208,63 @@ func (step Step) validate() error {
 	if step.Expect.Status < 100 || step.Expect.Status > 599 {
 		return errors.New("expect.status must be an HTTP status code")
 	}
+	if step.Contract != nil {
+		seenPaths := make(map[string]bool, len(step.Contract.Response.Overrides))
+		for index, override := range step.Contract.Response.Overrides {
+			if !strings.HasPrefix(override.Path, "$.") {
+				return fmt.Errorf("contract.response.overrides[%d].path must start with $.", index)
+			}
+			if seenPaths[override.Path] {
+				return fmt.Errorf("contract.response.overrides contains duplicate path %q", override.Path)
+			}
+			seenPaths[override.Path] = true
+			if len(override.Types) == 0 {
+				return fmt.Errorf("contract.response.overrides[%d].types must not be empty", index)
+			}
+			for _, typeName := range override.Types {
+				if !allowedOverrideType(typeName) {
+					return fmt.Errorf("contract.response.overrides[%d] uses unsupported type %q", index, typeName)
+				}
+			}
+			if strings.TrimSpace(override.Reason) == "" {
+				return fmt.Errorf("contract.response.overrides[%d].reason is required", index)
+			}
+		}
+	}
 	return nil
 }
 
-func (executor *Executor) executeStep(ctx context.Context, step Step, captures map[string]string) (string, error) {
+func allowedOverrideType(typeName string) bool {
+	switch typeName {
+	case "string", "number", "integer", "boolean", "object", "array", "null":
+		return true
+	default:
+		return false
+	}
+}
+
+func (executor *Executor) executeStep(ctx context.Context, step Step, captures map[string]string) (string, []string, error) {
 	path, err := interpolate(step.Request.Path, captures)
 	if err != nil {
-		return step.Name, fmt.Errorf("step %q: %w", step.Name, err)
+		return step.Name, nil, fmt.Errorf("step %q: %w", step.Name, err)
 	}
 	operation, ok := executor.openAPI.Match(step.Request.Method, path)
 	if !ok {
-		return step.Name, fmt.Errorf("step %q: request does not match an OpenAPI operation", step.Name)
+		return step.Name, nil, fmt.Errorf("step %q: request does not match an OpenAPI operation", step.Name)
 	}
 	if step.Operation != "" && step.Operation != operation.ID {
-		return step.Name, fmt.Errorf("step %q: operation_id %q does not match request operation %q", step.Name, step.Operation, operation.ID)
+		return step.Name, nil, fmt.Errorf("step %q: operation_id %q does not match request operation %q", step.Name, step.Operation, operation.ID)
 	}
 
 	body, err := interpolate(step.Request.Body, captures)
 	if err != nil {
-		return step.Name, fmt.Errorf("step %q: %w", step.Name, err)
+		return step.Name, nil, fmt.Errorf("step %q: %w", step.Name, err)
 	}
 	headers := make(http.Header, len(step.Request.Headers))
 	for name, value := range step.Request.Headers {
 		resolved, err := interpolate(value, captures)
 		if err != nil {
-			return step.Name, fmt.Errorf("step %q: %w", step.Name, err)
+			return step.Name, nil, fmt.Errorf("step %q: %w", step.Name, err)
 		}
 		headers.Set(name, resolved)
 	}
@@ -221,14 +274,14 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 	validationURL := executor.openAPI.ValidationURL(requestURL, path)
 	contractRequest, err := http.NewRequestWithContext(ctx, method, validationURL, bytes.NewReader([]byte(body)))
 	if err != nil {
-		return step.Name, fmt.Errorf("step %q: request URL is invalid", step.Name)
+		return step.Name, nil, fmt.Errorf("step %q: request URL is invalid", step.Name)
 	}
 	contractRequest.Header = headers.Clone()
 	if operation.RequiresAuthorizationHeader && contractRequest.Header.Get("Authorization") == "" {
 		contractRequest.Header.Set("Authorization", "Bearer apiflow-managed")
 	}
 	if err := executor.openAPI.ValidateRequest(contractRequest); err != nil {
-		return step.Name, fmt.Errorf("step %q: request contract: %w", step.Name, err)
+		return step.Name, nil, fmt.Errorf("step %q: request contract: %w", step.Name, err)
 	}
 
 	response, err := executor.httpClient.Do(ctx, runner.Request{
@@ -238,7 +291,7 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 		Body:    []byte(body),
 	})
 	if err != nil {
-		return step.Name, fmt.Errorf("step %q: HTTP execution failed", step.Name)
+		return step.Name, nil, fmt.Errorf("step %q: HTTP execution failed", step.Name)
 	}
 
 	contractResponse := &http.Response{
@@ -247,24 +300,44 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 		Body:       io.NopCloser(bytes.NewReader(response.Body)),
 		Request:    contractRequest,
 	}
-	if err := executor.openAPI.ValidateResponse(contractRequest, contractResponse); err != nil {
-		return step.Name, fmt.Errorf("step %q: response contract: %w", step.Name, err)
+	responseOverrides := responseTypeOverrides(step.Contract)
+	appliedPaths, err := executor.openAPI.ValidateResponseWithOverrides(contractRequest, contractResponse, responseOverrides)
+	if err != nil {
+		return step.Name, nil, fmt.Errorf("step %q: response contract: %w", step.Name, err)
+	}
+	appliedOverrides := make([]string, len(appliedPaths))
+	for position, path := range appliedPaths {
+		appliedOverrides[position] = step.Name + ": " + path
 	}
 
 	for name, jsonPath := range step.Capture {
 		value, err := jsonValue(response.Body, jsonPath)
 		if err != nil {
-			return step.Name, fmt.Errorf("step %q: capture %q failed", step.Name, name)
+			return step.Name, appliedOverrides, fmt.Errorf("step %q: capture %q failed", step.Name, name)
 		}
 		captures[name] = value
 	}
 	if !contains(operation.ResponseCodes, strconv.Itoa(response.StatusCode)) {
-		return step.Name, fmt.Errorf("step %q: response status %d is not documented by OpenAPI", step.Name, response.StatusCode)
+		return step.Name, appliedOverrides, fmt.Errorf("step %q: response status %d is not documented by OpenAPI", step.Name, response.StatusCode)
 	}
 	if response.StatusCode != step.Expect.Status {
-		return step.Name, fmt.Errorf("step %q: response status %d, want %d", step.Name, response.StatusCode, step.Expect.Status)
+		return step.Name, appliedOverrides, fmt.Errorf("step %q: response status %d, want %d", step.Name, response.StatusCode, step.Expect.Status)
 	}
-	return step.Name, nil
+	return step.Name, appliedOverrides, nil
+}
+
+func responseTypeOverrides(contract *Contract) []apiflowopenapi.ResponseTypeOverride {
+	if contract == nil {
+		return nil
+	}
+	overrides := make([]apiflowopenapi.ResponseTypeOverride, 0, len(contract.Response.Overrides))
+	for _, override := range contract.Response.Overrides {
+		overrides = append(overrides, apiflowopenapi.ResponseTypeOverride{
+			Path:  override.Path,
+			Types: override.Types,
+		})
+	}
+	return overrides
 }
 
 func interpolate(value string, captures map[string]string) (string, error) {

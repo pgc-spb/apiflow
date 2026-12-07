@@ -293,6 +293,124 @@ steps:
 	}
 }
 
+func TestExecutorAllowsDeclaredResponseTypeOverride(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: nullable-address-line
+profile: rec
+steps:
+  - name: read
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+    contract:
+      response:
+        overrides:
+          - path: $.insuree.address.line2
+            types: [string, "null"]
+            reason: PP currently returns null for addresses without a second line
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: Override Test, version: v1}
+paths:
+  /resources/{id}:
+    get:
+      operationId: getResource
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [insuree]
+                properties:
+                  insuree:
+                    type: object
+                    required: [address]
+                    properties:
+                      address:
+                        type: object
+                        required: [line2]
+                        properties:
+                          line2: {type: string}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"insuree":{"address":{"line2":null}}}`),
+		}, nil
+	}}
+
+	report, err := NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(report.ContractOverrides) != 1 || report.ContractOverrides[0] != "read: $.insuree.address.line2" {
+		t.Fatalf("overrides = %#v", report.ContractOverrides)
+	}
+}
+
+func TestExecutorDoesNotExtendOverrideBeyondDeclaredTypes(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: invalid-null-override
+profile: rec
+steps:
+  - name: read
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+    contract:
+      response:
+        overrides:
+          - path: $.id
+            types: [string, "null"]
+            reason: nullable identifier contract defect
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index := compileContractIndex(t)
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"id":123}`),
+		}, nil
+	}}
+
+	_, err = NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err == nil || !strings.Contains(err.Error(), "response contract") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestParseRejectsContractOverrideWithoutReason(t *testing.T) {
+	_, err := Parse(strings.NewReader(`
+name: undocumented-override
+profile: rec
+steps:
+  - name: read
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+    contract:
+      response:
+        overrides:
+          - path: $.id
+            types: [string, "null"]
+`))
+	if err == nil || !strings.Contains(err.Error(), "reason") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestExecutorRejectsInvalidResponseBodyAgainstSchema(t *testing.T) {
 	workflow, err := Parse(strings.NewReader(`
 name: invalid-response

@@ -1,8 +1,11 @@
 package openapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -56,6 +59,12 @@ type requestParameter struct {
 	Required   bool
 	Overridden bool
 	Schema     *base.SchemaProxy
+}
+
+// ResponseTypeOverride permits explicitly declared runtime JSON types at one path.
+type ResponseTypeOverride struct {
+	Path  string
+	Types []string
 }
 
 // Compile parses and indexes an OpenAPI 3.x document.
@@ -343,14 +352,158 @@ func decodeParameterValue(schema *base.Schema, rawValue string) (any, bool) {
 
 // ValidateResponse checks the response status, headers, and body against the request operation.
 func (index *Index) ValidateResponse(request *http.Request, response *http.Response) error {
+	_, err := index.ValidateResponseWithOverrides(request, response, nil)
+	return err
+}
+
+// ValidateResponseWithOverrides validates a response while allowing explicitly declared runtime types at exact JSON paths.
+func (index *Index) ValidateResponseWithOverrides(request *http.Request, response *http.Response, overrides []ResponseTypeOverride) ([]string, error) {
 	if index.validator == nil {
-		return errors.New("OpenAPI response validator is not configured")
+		return nil, errors.New("OpenAPI response validator is not configured")
 	}
+	var runtimeBody any
+	if len(overrides) > 0 && response.Body != nil {
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			return nil, errors.New("read response for contract overrides failed")
+		}
+		response.Body = io.NopCloser(strings.NewReader(string(body)))
+		if err := json.Unmarshal(body, &runtimeBody); err != nil {
+			return nil, errors.New("response contract override requires a JSON body")
+		}
+	}
+
 	valid, validationErrors := index.validator.ValidateHttpResponse(request, response)
 	if valid {
-		return nil
+		return nil, nil
 	}
-	return formatValidationErrors(validationErrors, "response")
+	filtered, applied := filterResponseOverrideErrors(runtimeBody, validationErrors, overrides)
+	if len(filtered) == 0 {
+		return applied, nil
+	}
+	return applied, formatValidationErrors(filtered, "response")
+}
+
+func filterResponseOverrideErrors(runtimeBody any, validationErrors []*validatorErrors.ValidationError, overrides []ResponseTypeOverride) ([]*validatorErrors.ValidationError, []string) {
+	if len(overrides) == 0 {
+		return validationErrors, nil
+	}
+	appliedSet := make(map[string]bool)
+	filtered := make([]*validatorErrors.ValidationError, 0, len(validationErrors))
+	for _, validationError := range validationErrors {
+		if validationError == nil || len(validationError.SchemaValidationErrors) == 0 {
+			filtered = append(filtered, validationError)
+			continue
+		}
+		remaining := make([]*validatorErrors.SchemaValidationFailure, 0, len(validationError.SchemaValidationErrors))
+		for _, schemaError := range validationError.SchemaValidationErrors {
+			path := normalizeJSONPath(schemaError.FieldPath)
+			if overrideAllowsRuntimeValue(runtimeBody, path, overrides) {
+				appliedSet[path] = true
+				continue
+			}
+			remaining = append(remaining, schemaError)
+		}
+		if len(remaining) == len(validationError.SchemaValidationErrors) {
+			filtered = append(filtered, validationError)
+			continue
+		}
+		if len(remaining) > 0 {
+			copy := *validationError
+			copy.SchemaValidationErrors = remaining
+			filtered = append(filtered, &copy)
+		}
+	}
+
+	applied := make([]string, 0, len(appliedSet))
+	for _, override := range overrides {
+		path := normalizeJSONPath(override.Path)
+		if appliedSet[path] {
+			applied = append(applied, path)
+			delete(appliedSet, path)
+		}
+	}
+	return filtered, applied
+}
+
+func overrideAllowsRuntimeValue(runtimeBody any, path string, overrides []ResponseTypeOverride) bool {
+	value, found := valueAtJSONPath(runtimeBody, path)
+	if !found {
+		return false
+	}
+	actualType := jsonRuntimeType(value)
+	for _, override := range overrides {
+		if normalizeJSONPath(override.Path) != path {
+			continue
+		}
+		for _, allowedType := range override.Types {
+			if allowedType == actualType || (allowedType == "number" && actualType == "integer") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeJSONPath(path string) string {
+	if path == "$" || strings.HasPrefix(path, "$.") {
+		return path
+	}
+	if path == "" {
+		return "$"
+	}
+	return "$." + strings.TrimPrefix(path, ".")
+}
+
+func valueAtJSONPath(root any, path string) (any, bool) {
+	if path == "$" {
+		return root, true
+	}
+	if !strings.HasPrefix(path, "$.") {
+		return nil, false
+	}
+	current := root
+	for _, segment := range strings.Split(strings.TrimPrefix(path, "$."), ".") {
+		switch typed := current.(type) {
+		case map[string]any:
+			value, ok := typed[segment]
+			if !ok {
+				return nil, false
+			}
+			current = value
+		case []any:
+			position, err := strconv.Atoi(segment)
+			if err != nil || position < 0 || position >= len(typed) {
+				return nil, false
+			}
+			current = typed[position]
+		default:
+			return nil, false
+		}
+	}
+	return current, true
+}
+
+func jsonRuntimeType(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return "null"
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case map[string]any:
+		return "object"
+	case []any:
+		return "array"
+	case float64:
+		if math.Trunc(typed) == typed {
+			return "integer"
+		}
+		return "number"
+	default:
+		return "unknown"
+	}
 }
 
 func formatValidationErrors(validationErrors []*validatorErrors.ValidationError, direction string) error {

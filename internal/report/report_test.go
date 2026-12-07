@@ -10,15 +10,16 @@ import (
 
 func TestWriteJSONProducesMachineReadableRedactedResult(t *testing.T) {
 	result := Result{
-		Scenario:         "resource-workflow",
-		Profile:          "rec",
-		Success:          false,
-		Error:            "response status 500, want 200",
-		ExecutedSteps:    []string{"create", "read"},
-		CleanupSteps:     []string{"delete"},
-		CaptureKeys:      []string{"resource_id"},
-		SpecSource:       "https://api.example.test/openapi.json",
-		SpecSourceSHA256: "abc123",
+		Scenario:          "resource-workflow",
+		Profile:           "rec",
+		Success:           false,
+		Error:             "response status 500, want 200",
+		ExecutedSteps:     []string{"create", "read"},
+		CleanupSteps:      []string{"delete"},
+		CaptureKeys:       []string{"resource_id"},
+		ContractOverrides: []string{"read: $.insuree.address.line2"},
+		SpecSource:        "https://api.example.test/openapi.json",
+		SpecSourceSHA256:  "abc123",
 	}
 
 	var output bytes.Buffer
@@ -33,19 +34,20 @@ func TestWriteJSONProducesMachineReadableRedactedResult(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if decoded.Scenario != result.Scenario || decoded.Success || decoded.CleanupSteps[0] != "delete" {
+	if decoded.Scenario != result.Scenario || decoded.Success || decoded.CleanupSteps[0] != "delete" || decoded.ContractOverrides[0] != "read: $.insuree.address.line2" {
 		t.Fatalf("decoded = %#v", decoded)
 	}
 }
 
 func TestWriteJUnitMarksFailedSuite(t *testing.T) {
 	result := Result{
-		Scenario:      "resource-workflow",
-		Profile:       "rec",
-		Success:       false,
-		Error:         "response contract: $.id expected string",
-		ExecutedSteps: []string{"create", "read"},
-		CleanupSteps:  []string{"delete"},
+		Scenario:          "resource-workflow",
+		Profile:           "rec",
+		Success:           false,
+		Error:             "response contract: $.id expected string",
+		ExecutedSteps:     []string{"create", "read"},
+		CleanupSteps:      []string{"delete"},
+		ContractOverrides: []string{"read: $.insuree.address.line2"},
 	}
 
 	var output bytes.Buffer
@@ -56,7 +58,7 @@ func TestWriteJUnitMarksFailedSuite(t *testing.T) {
 		t.Fatalf("invalid XML: %v", err)
 	}
 
-	for _, expected := range []string{`name="resource-workflow"`, `failures="1"`, `<failure`, `response contract`} {
+	for _, expected := range []string{`name="resource-workflow"`, `failures="1"`, `<failure`, `response contract`, `contract-overrides="$.insuree.address.line2"`} {
 		if !strings.Contains(output.String(), expected) {
 			t.Fatalf("output missing %q: %s", expected, output.String())
 		}

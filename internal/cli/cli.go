@@ -442,14 +442,15 @@ func runScenario(arguments []string, stdout, stderr io.Writer) error {
 	executor := scenario.NewExecutor(value.API.BaseURL, runner.NewClient(httpClient, tokenProvider, value.HTTP.ResponseBodyLimit), openAPI, cleanupPolicy)
 	runReport, runErr := executor.Run(context.Background(), workflow)
 	result := reporting.Result{
-		Scenario:         workflow.Name,
-		Profile:          value.Name,
-		Success:          runErr == nil,
-		ExecutedSteps:    runReport.Executed,
-		CleanupSteps:     runReport.CleanupExecuted,
-		CaptureKeys:      sortedKeys(runReport.Captures),
-		SpecSource:       value.API.OpenAPIURL,
-		SpecSourceSHA256: specDigest,
+		Scenario:          workflow.Name,
+		Profile:           value.Name,
+		Success:           runErr == nil,
+		ExecutedSteps:     runReport.Executed,
+		CleanupSteps:      runReport.CleanupExecuted,
+		CaptureKeys:       sortedKeys(runReport.Captures),
+		ContractOverrides: append([]string(nil), runReport.ContractOverrides...),
+		SpecSource:        value.API.OpenAPIURL,
+		SpecSourceSHA256:  specDigest,
 	}
 	if runErr != nil {
 		result.Error = runErr.Error()

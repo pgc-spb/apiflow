@@ -132,6 +132,19 @@ cleanup:
       status: 204
 ```
 
+A scenario can correct one known OpenAPI defect without changing or disabling the source contract:
+
+```yaml
+contract:
+  response:
+    overrides:
+      - path: $.insuree.address.line2
+        types: [string, "null"]
+        reason: PP returns null for an address without a second line
+```
+
+The override is step-local, must include a reason, and only applies when the runtime type at the exact path is listed. Other schema failures and every status/header assertion still run normally. Applied overrides are included in JSON and JUnit reports.
+
 Cleanup runs in reverse declaration order. Policies are:
 
 - `never`: skip cleanup and warn/report retained resources in the future report format;
