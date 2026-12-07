@@ -38,10 +38,11 @@ type Index struct {
 
 // Operation describes the request and response contract used by a scenario.
 type Operation struct {
-	ID            string
-	Method        string
-	Path          string
-	ResponseCodes []string
+	ID                          string
+	Method                      string
+	Path                        string
+	ResponseCodes               []string
+	RequiresAuthorizationHeader bool
 }
 
 type requestSchema struct {
@@ -136,6 +137,12 @@ func Compile(source []byte) (*Index, error) {
 				index.byID[operation.ID] = operationPosition
 			}
 			index.parameters[operationPosition] = mergeParameters(pathItem.Parameters, openAPIOperation.Parameters)
+			for _, parameter := range index.parameters[operationPosition] {
+				if parameter.In == "header" && strings.EqualFold(parameter.Name, "Authorization") && parameter.Required {
+					operation.RequiresAuthorizationHeader = true
+					break
+				}
+			}
 			if openAPIOperation.RequestBody != nil && openAPIOperation.RequestBody.Content != nil {
 				for mediaType, content := range openAPIOperation.RequestBody.Content.FromOldest() {
 					if content != nil && content.Schema != nil {

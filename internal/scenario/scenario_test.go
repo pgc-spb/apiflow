@@ -224,6 +224,45 @@ paths:
 	}
 }
 
+func TestExecutorValidatesManagedAuthorizationHeader(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: managed-auth
+profile: rec
+steps:
+  - name: list
+    request: {method: GET, path: /communities}
+    expect: {status: 200}
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: Test, version: v1}
+paths:
+  /communities:
+    get:
+      operationId: list
+      parameters:
+        - name: Authorization
+          in: header
+          required: true
+          schema: {type: string}
+      responses: {"200": {description: OK}}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{StatusCode: http.StatusOK}, nil
+	}}
+
+	_, err = NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err != nil {
+		t.Fatalf("Run rejected runner-managed Authorization: %v", err)
+	}
+}
+
 func TestExecutorRejectsInvalidRequestBodyBeforeHTTP(t *testing.T) {
 	workflow, err := Parse(strings.NewReader(`
 name: invalid-request

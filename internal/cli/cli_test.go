@@ -38,7 +38,7 @@ cleanup:
 	}
 }
 
-func TestRunInspectFetchesAuthenticatedOpenAPIDocument(t *testing.T) {
+func TestRunInspectFetchesPublicOpenAPIDocumentWithoutToken(t *testing.T) {
 	var tokenRequests, specRequests int
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
@@ -48,8 +48,9 @@ func TestRunInspectFetchesAuthenticatedOpenAPIDocument(t *testing.T) {
 			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
 		case "/openapi.json":
 			specRequests++
-			if request.Header.Get("Authorization") != "Bearer token-value" {
-				t.Errorf("spec Authorization = %q", request.Header.Get("Authorization"))
+			if authorization := request.Header.Get("Authorization"); authorization != "" {
+				http.Error(writer, "public specification rejected bearer authentication", http.StatusUnauthorized)
+				return
 			}
 			fmt.Fprint(writer, liveDocument)
 		default:
@@ -64,13 +65,45 @@ func TestRunInspectFetchesAuthenticatedOpenAPIDocument(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if tokenRequests != 1 || specRequests != 1 {
+	if tokenRequests != 0 || specRequests != 1 {
 		t.Fatalf("requests = token:%d spec:%d", tokenRequests, specRequests)
 	}
 	for _, expected := range []string{"Third Party Test", "GET /resources/{id}", "getResource"} {
 		if !strings.Contains(stdout.String(), expected) {
 			t.Fatalf("stdout missing %q: %s", expected, stdout.String())
 		}
+	}
+}
+
+func TestRunInspectRetriesProtectedOpenAPIDocumentWithToken(t *testing.T) {
+	var tokenRequests, specRequests int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			tokenRequests++
+			writer.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
+		case "/openapi.json":
+			specRequests++
+			if request.Header.Get("Authorization") != "Bearer token-value" {
+				writer.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprint(writer, liveDocument)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	profilePath := writeProfile(t, server.URL)
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"inspect", "--profile", profilePath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if tokenRequests != 1 || specRequests != 2 {
+		t.Fatalf("requests = token:%d spec:%d", tokenRequests, specRequests)
 	}
 }
 

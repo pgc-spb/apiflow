@@ -252,17 +252,25 @@ func loadProfileAndOpenAPI(ctx context.Context, profilePath string) (profile.Pro
 		return profile.Profile{}, nil, "", err
 	}
 	httpClient := newHTTPClient(value)
-	tokenProvider := newTokenProvider(value, httpClient)
-	requestClient := runner.NewClient(httpClient, tokenProvider, value.HTTP.ResponseBodyLimit)
-	response, err := requestClient.Do(ctx, runner.Request{
+	request := runner.Request{
 		Method: http.MethodGet,
 		URL:    value.API.OpenAPIURL,
 		Headers: http.Header{
 			"Accept": []string{"application/json, application/yaml, application/x-yaml"},
 		},
-	})
+	}
+	publicClient := runner.NewClient(httpClient, nil, value.HTTP.ResponseBodyLimit)
+	response, err := publicClient.Do(ctx, request)
 	if err != nil {
 		return profile.Profile{}, nil, "", fmt.Errorf("fetch OpenAPI: %w", err)
+	}
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		tokenProvider := newTokenProvider(value, httpClient)
+		authenticatedClient := runner.NewClient(httpClient, tokenProvider, value.HTTP.ResponseBodyLimit)
+		response, err = authenticatedClient.Do(ctx, request)
+		if err != nil {
+			return profile.Profile{}, nil, "", fmt.Errorf("fetch OpenAPI with authentication: %w", err)
+		}
 	}
 	if response.StatusCode != http.StatusOK {
 		return profile.Profile{}, nil, "", fmt.Errorf("fetch OpenAPI: status %d", response.StatusCode)

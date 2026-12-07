@@ -224,6 +224,9 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 		return step.Name, fmt.Errorf("step %q: request URL is invalid", step.Name)
 	}
 	contractRequest.Header = headers.Clone()
+	if operation.RequiresAuthorizationHeader && contractRequest.Header.Get("Authorization") == "" {
+		contractRequest.Header.Set("Authorization", "Bearer apiflow-managed")
+	}
 	if err := executor.openAPI.ValidateRequest(contractRequest); err != nil {
 		return step.Name, fmt.Errorf("step %q: request contract: %w", step.Name, err)
 	}
