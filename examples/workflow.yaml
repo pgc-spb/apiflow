@@ -1,0 +1,10 @@
+name: resource-smoke
+profile: example
+steps:
+  - name: read-resource
+    operation_id: getResource
+    request:
+      method: GET
+      path: /resources/example-id
+    expect:
+      status: 200

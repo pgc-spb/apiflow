@@ -1,0 +1,17 @@
+name: example
+api:
+  base_url: https://api.example.test/v1
+  openapi_url: https://api.example.test/openapi.json
+auth:
+  type: oauth2-client-credentials
+  token_url: https://identity.example.test/token
+  client_id: ${APIFLOW_CLIENT_ID}
+  client_secret: ${APIFLOW_CLIENT_SECRET}
+  scopes:
+    - api:read
+  refresh_skew: 1m
+http:
+  request_timeout: 15s
+  response_body_limit: 4194304
+cleanup:
+  default: never

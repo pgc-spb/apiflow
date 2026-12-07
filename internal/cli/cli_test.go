@@ -1,0 +1,317 @@
+package cli
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRunValidateProfileStaysOffline(t *testing.T) {
+	profilePath := writeFile(t, "profile.yaml", `
+name: local
+api:
+  base_url: http://127.0.0.1:1/api/v1
+  openapi_url: http://127.0.0.1:1/openapi.json
+auth:
+  type: oauth2-client-credentials
+  token_url: http://127.0.0.1:1/token
+  client_id: ${APIFLOW_CLIENT_ID}
+  client_secret: ${APIFLOW_CLIENT_SECRET}
+cleanup:
+  default: never
+`)
+	t.Setenv("APIFLOW_CLIENT_ID", "client-id")
+	t.Setenv("APIFLOW_CLIENT_SECRET", "client-secret")
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"validate", "--profile", profilePath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "profile is valid") {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestRunInspectFetchesAuthenticatedOpenAPIDocument(t *testing.T) {
+	var tokenRequests, specRequests int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			tokenRequests++
+			writer.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
+		case "/openapi.json":
+			specRequests++
+			if request.Header.Get("Authorization") != "Bearer token-value" {
+				t.Errorf("spec Authorization = %q", request.Header.Get("Authorization"))
+			}
+			fmt.Fprint(writer, liveDocument)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	profilePath := writeProfile(t, server.URL)
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"inspect", "--profile", profilePath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if tokenRequests != 1 || specRequests != 1 {
+		t.Fatalf("requests = token:%d spec:%d", tokenRequests, specRequests)
+	}
+	for _, expected := range []string{"Third Party Test", "GET /resources/{id}", "getResource"} {
+		if !strings.Contains(stdout.String(), expected) {
+			t.Fatalf("stdout missing %q: %s", expected, stdout.String())
+		}
+	}
+}
+
+func TestRunExecutesScenarioUsingLiveOpenAPIIndex(t *testing.T) {
+	var apiRequests int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
+		case "/openapi.json":
+			fmt.Fprint(writer, liveDocument)
+		case "/api/v1/resources/123":
+			apiRequests++
+			if request.Header.Get("Authorization") != "Bearer token-value" {
+				t.Errorf("API Authorization = %q", request.Header.Get("Authorization"))
+			}
+			fmt.Fprint(writer, `{"id":"123","state":"ready"}`)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	profilePath := writeProfile(t, server.URL)
+	scenarioPath := writeFile(t, "workflow.yaml", `
+name: resource-smoke
+profile: local
+steps:
+  - name: read-resource
+    operation_id: getResource
+    request:
+      method: GET
+      path: /resources/123
+    expect:
+      status: 200
+    capture:
+      state: state
+`)
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"run", "--profile", profilePath, "--scenario", scenarioPath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if apiRequests != 1 {
+		t.Fatalf("API requests = %d", apiRequests)
+	}
+	if !strings.Contains(stdout.String(), "resource-smoke: ok") || !strings.Contains(stdout.String(), "captured: state") {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestRunWritesJSONAndJUnitReports(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
+		case "/openapi.json":
+			fmt.Fprint(writer, liveDocument)
+		case "/api/v1/resources/123":
+			writer.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(writer, `{"id":"123","state":"ready"}`)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	directory := t.TempDir()
+	jsonPath := filepath.Join(directory, "report.json")
+	junitPath := filepath.Join(directory, "report.xml")
+	profilePath := writeProfile(t, server.URL)
+	scenarioPath := writeFile(t, "workflow.yaml", `
+name: resource-smoke
+profile: local
+steps:
+  - name: read-resource
+    operation_id: getResource
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+`)
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"run", "--profile", profilePath, "--scenario", scenarioPath, "--json-report", jsonPath, "--junit-report", junitPath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	jsonReport, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("ReadFile JSON: %v", err)
+	}
+	junitReport, err := os.ReadFile(junitPath)
+	if err != nil {
+		t.Fatalf("ReadFile JUnit: %v", err)
+	}
+	if !bytes.Contains(jsonReport, []byte(`"scenario": "resource-smoke"`)) {
+		t.Fatalf("JSON = %s", jsonReport)
+	}
+	if !bytes.Contains(junitReport, []byte(`name="resource-smoke"`)) {
+		t.Fatalf("JUnit = %s", junitReport)
+	}
+}
+
+func TestRunSyncWritesFixturesAndCheckDetectsStaleFile(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			fmt.Fprint(writer, `{"access_token":"token-value","expires_in":3600}`)
+		case "/openapi.json":
+			fmt.Fprint(writer, fixtureDocument)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	profilePath := writeProfile(t, server.URL)
+	outputPath := filepath.Join(t.TempDir(), "generated", "fixtures.yaml")
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"sync", "--profile", profilePath, "--output", outputPath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("sync exit = %d, stderr = %s", code, stderr.String())
+	}
+	generated, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.Contains(generated, []byte("operationId: createResource")) || !bytes.Contains(generated, []byte("maximum:")) {
+		t.Fatalf("generated fixture = %s", generated)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"sync", "--check", "--profile", profilePath, "--output", outputPath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("sync check exit = %d, stderr = %s", code, stderr.String())
+	}
+	if err := os.WriteFile(outputPath, append(generated, []byte("# stale\n")...), 0o600); err != nil {
+		t.Fatalf("WriteFile stale: %v", err)
+	}
+	staleBytes, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("ReadFile stale: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"sync", "--check", "--profile", profilePath, "--output", outputPath}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "out of date") {
+		t.Fatalf("stale check exit = %d, stderr = %q", code, stderr.String())
+	}
+	afterCheck, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("ReadFile after check: %v", err)
+	}
+	if !bytes.Equal(afterCheck, staleBytes) {
+		t.Fatal("--check modified the managed fixture file")
+	}
+}
+
+func TestRunDoesNotExposeClientSecretOnFailure(t *testing.T) {
+	profilePath := writeFile(t, "profile.yaml", `
+name: invalid
+api:
+  base_url: not-a-url
+  openapi_url: https://api.example.test/openapi.json
+auth:
+  type: oauth2-client-credentials
+  token_url: https://auth.example.test/token
+  client_id: client
+  client_secret: ${APIFLOW_CLIENT_SECRET}
+cleanup:
+  default: never
+`)
+	t.Setenv("APIFLOW_CLIENT_SECRET", "do-not-print")
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"validate", "--profile", profilePath}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("validate succeeded")
+	}
+	if strings.Contains(stderr.String(), "do-not-print") || strings.Contains(stdout.String(), "do-not-print") {
+		t.Fatalf("secret leaked: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func writeProfile(t *testing.T, serverURL string) string {
+	t.Helper()
+	return writeFile(t, "profile.yaml", fmt.Sprintf(`
+name: local
+api:
+  base_url: %s/api/v1
+  openapi_url: %s/openapi.json
+auth:
+  type: oauth2-client-credentials
+  token_url: %s/token
+  client_id: client
+  client_secret: secret
+http:
+  request_timeout: 5s
+cleanup:
+  default: never
+`, serverURL, serverURL, serverURL))
+}
+
+func writeFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return path
+}
+
+const liveDocument = `
+openapi: 3.1.0
+info: {title: Third Party Test, version: v1.0}
+paths:
+  /resources/{id}:
+    get:
+      operationId: getResource
+      responses:
+        "200": {description: OK}
+`
+
+const fixtureDocument = `
+openapi: 3.1.0
+info: {title: Fixture API, version: v1.0}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string, minLength: 2, maxLength: 5}
+      responses:
+        "201": {description: Created}
+`

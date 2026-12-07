@@ -1,0 +1,17 @@
+# Local credentials and profiles
+.env
+.env.*
+*.local.yaml
+*.local.yml
+
+# Build and test output
+bin/
+dist/
+coverage.out
+*.test
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
