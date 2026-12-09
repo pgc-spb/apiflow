@@ -43,3 +43,49 @@ jobs:
 
       - name: Build
         run: go build ./cmd/apiflow
+
+  tag-main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create next patch tag
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          latest="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1)"
+          if [ -z "$latest" ]; then
+            major=0
+            minor=1
+            patch=0
+          else
+            version="${latest#v}"
+            major="${version%%.*}"
+            remainder="${version#*.}"
+            minor="${remainder%%.*}"
+            patch="${remainder##*.}"
+            patch=$((10#$patch + 1))
+          fi
+
+          next="v${major}.${minor}.${patch}"
+          while git rev-parse -q --verify "refs/tags/$next" >/dev/null; do
+            patch=$((patch + 1))
+            next="v${major}.${minor}.${patch}"
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "Latest tag: ${latest:-none}"
+          echo "Creating tag: $next"
+          git tag -a "$next" -m "Release $next"
+          git push origin "refs/tags/$next"

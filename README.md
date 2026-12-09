@@ -92,6 +92,12 @@ cleanup:
 
 This makes cleanup conditional and avoids attempting a request after a resource identifier was never returned.
 
+## Releases
+
+Every successful push to `main` creates the next patch `vMAJOR.MINOR.PATCH`
+tag. The first tag is `v0.1.0`. Consumer repositories resolve the newest
+available `v*.*.*` tag instead of pinning a commit SHA.
+
 ## Status
 
 Project commands:
