@@ -46,6 +46,52 @@ The escape hatch is deliberately controlled:
 
 This lets tests continue to expose real implementation behavior while preserving evidence of the contract defect until the specification or service is fixed.
 
+For a confirmed live status that is absent from OpenAPI, a step can allow that status explicitly:
+
+```yaml
+contract:
+  response:
+    status_codes: [400]
+    status_reason: The live API returns 400 for a duplicate resource
+expect:
+  status: 400
+```
+
+Response bodies can be checked with JSONPath assertions:
+
+```yaml
+expect:
+  status: 400
+  body:
+    jsonpath:
+      $.detail:
+        contains: "duplicate"
+```
+
+Supported JSONPath assertions are `equals`, `contains`, `matches`, `exists`, and `is_null`. The assertion path is limited to dot-separated JSON object and array indexes in this release.
+
+An identifier that may be absent on an unsuccessful response can be captured optionally:
+
+```yaml
+capture_optional:
+  resource_id: subscriptionId
+```
+
+Cleanup steps can depend on an optional capture:
+
+```yaml
+cleanup:
+  - name: delete-created-resource
+    when_capture: resource_id
+    request:
+      method: DELETE
+      path: /resources/${captures.resource_id}
+    expect:
+      status: 204
+```
+
+This makes cleanup conditional and avoids attempting a request after a resource identifier was never returned.
+
 ## Status
 
 Project commands:

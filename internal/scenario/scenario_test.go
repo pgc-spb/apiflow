@@ -293,6 +293,348 @@ steps:
 	}
 }
 
+func TestExecutorAllowsDeclaredUndocumentedStatus(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: rejected-create
+profile: rec
+steps:
+  - name: create
+    request: {method: POST, path: /resources, body: '{}'}
+    expect:
+      status: 400
+      body_contains: "already exists"
+    contract:
+      response:
+        status_codes: [400]
+        status_reason: The live API returns 400 for the duplicate resource
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: Duplicate Test, version: v1}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      responses:
+        "200": {description: OK}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"detail":"resource already exists"}`),
+		}, nil
+	}}
+
+	report, err := NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(report.ContractOverrides) != 1 || !strings.Contains(report.ContractOverrides[0], "HTTP 400") {
+		t.Fatalf("contract overrides = %#v", report.ContractOverrides)
+	}
+}
+
+func TestExecutorCapturesOptionalValueWhenPresent(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: optional-capture-present
+profile: rec
+steps:
+  - name: create
+    request: {method: POST, path: /resources, body: '{}'}
+    expect: {status: 201}
+    capture_optional: {resource_id: id}
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: Optional Capture Present, version: v1}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      responses:
+        "201": {description: Created}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusCreated,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"id":"res-123"}`),
+		}, nil
+	}}
+
+	report, err := NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if report.Captures["resource_id"] != "res-123" {
+		t.Fatalf("optional capture = %#v", report.Captures)
+	}
+}
+
+func TestExecutorAllowsOptionalCaptureToBeMissing(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: optional-capture
+profile: rec
+steps:
+  - name: create
+    request: {method: POST, path: /resources, body: '{}'}
+    expect: {status: 400}
+    capture_optional: {resource_id: id}
+    contract:
+      response:
+        status_codes: [400]
+        status_reason: The live API rejects this create request
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: Optional Capture, version: v1}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      responses:
+        "200": {description: OK}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"detail":"rejected"}`),
+		}, nil
+	}}
+
+	report, err := NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, captured := report.Captures["resource_id"]; captured {
+		t.Fatalf("missing optional capture was recorded: %#v", report.Captures)
+	}
+}
+
+func TestExecutorSkipsCleanupWhenNamedCaptureIsUnavailable(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: conditional-cleanup
+profile: rec
+requires_cleanup: true
+steps:
+  - name: create
+    request: {method: POST, path: /resources, body: '{}'}
+    expect: {status: 400}
+    capture_optional: {resource_id: id}
+    contract:
+      response:
+        status_codes: [400]
+        status_reason: The live API rejects this create request
+cleanup:
+  - name: delete
+    when_capture: resource_id
+    request: {method: DELETE, path: "/resources/${captures.resource_id}"}
+    expect: {status: 204}
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: Conditional Cleanup, version: v1}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      responses:
+        "200": {description: OK}
+  /resources/{id}:
+    delete:
+      operationId: deleteResource
+      responses:
+        "204": {description: Deleted}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"detail":"rejected"}`),
+		}, nil
+	}}
+
+	_, err = NewExecutor("https://api.example.test", client, index, profile.CleanupAlways).Run(context.Background(), workflow)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(client.requests) != 1 {
+		t.Fatalf("conditional cleanup ran without its capture: %#v", client.requests)
+	}
+}
+
+func TestExecutorAllowsJSONPathResponseContains(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: json-response
+profile: rec
+steps:
+  - name: create
+    request: {method: POST, path: /resources, body: '{}'}
+    expect:
+      status: 400
+      body:
+        jsonpath:
+          $.detail:
+            contains: "already exists"
+    contract:
+      response:
+        status_codes: [400]
+        status_reason: The live API rejects duplicate resources
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: JSON Assertion, version: v1}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      responses:
+        "200": {description: OK}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"detail":"resource already exists"}`),
+		}, nil
+	}}
+
+	_, err = NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+func TestExecutorRejectsJSONPathResponseMismatch(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: json-response-mismatch
+profile: rec
+steps:
+  - name: create
+    request: {method: POST, path: /resources, body: '{}'}
+    expect:
+      status: 400
+      body:
+        jsonpath:
+          $.detail:
+            contains: "already exists"
+    contract:
+      response:
+        status_codes: [400]
+        status_reason: The live API rejects duplicate resources
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: JSON Assertion Mismatch, version: v1}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      responses:
+        "200": {description: OK}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"detail":"validation failed"}`),
+		}, nil
+	}}
+
+	_, err = NewExecutor("https://api.example.test", client, index, profile.CleanupNever).Run(context.Background(), workflow)
+	if err == nil || !strings.Contains(err.Error(), "response body assertion") ||
+		!strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestExecutorSkipsCleanupWhenCaptureIsUnavailable(t *testing.T) {
+	workflow, err := Parse(strings.NewReader(`
+name: failed-create
+profile: rec
+requires_cleanup: true
+steps:
+  - name: create
+    request: {method: POST, path: /resources, body: '{}'}
+    expect: {status: 200}
+    capture: {resource_id: id}
+cleanup:
+  - name: delete
+    request: {method: DELETE, path: "/resources/${captures.resource_id}"}
+    expect: {status: 204}
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	index, err := apiflowopenapi.Compile([]byte(`
+openapi: 3.1.0
+info: {title: Failed Create, version: v1}
+paths:
+  /resources:
+    post:
+      operationId: createResource
+      responses:
+        "200": {description: OK}
+  /resources/{id}:
+    delete:
+      operationId: deleteResource
+      responses:
+        "204": {description: Deleted}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	client := &fakeHTTPClient{respond: func(runner.Request) (*runner.Response, error) {
+		return &runner.Response{StatusCode: http.StatusBadRequest, Body: []byte(`{"detail":"failed"}`)}, nil
+	}}
+
+	_, err = NewExecutor("https://api.example.test", client, index, profile.CleanupAlways).Run(context.Background(), workflow)
+	if err == nil {
+		t.Fatal("Run unexpectedly succeeded")
+	}
+	if len(client.requests) != 1 {
+		t.Fatalf("cleanup ran after capture was unavailable: %#v", client.requests)
+	}
+}
+
 func TestExecutorAllowsDeclaredResponseTypeOverride(t *testing.T) {
 	workflow, err := Parse(strings.NewReader(`
 name: nullable-address-line
@@ -306,7 +648,7 @@ steps:
         overrides:
           - path: $.insuree.address.line2
             types: [string, "null"]
-            reason: PP currently returns null for addresses without a second line
+            reason: The live API currently returns null for addresses without a second line
 `))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)

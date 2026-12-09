@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +20,8 @@ import (
 )
 
 var captureReference = regexp.MustCompile(`\$\{captures\.([A-Za-z_][A-Za-z0-9_]*)\}`)
+var environmentReference = regexp.MustCompile(`\$\{env\.([A-Za-z_][A-Za-z0-9_]*)\}`)
+var captureNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Scenario is a human-owned ordered API workflow.
 type Scenario struct {
@@ -32,12 +35,14 @@ type Scenario struct {
 
 // Step describes one HTTP operation and its assertions.
 type Step struct {
-	Name      string            `yaml:"name"`
-	Request   Request           `yaml:"request"`
-	Expect    Expect            `yaml:"expect"`
-	Capture   map[string]string `yaml:"capture,omitempty"`
-	Operation string            `yaml:"operation_id,omitempty"`
-	Contract  *Contract         `yaml:"contract,omitempty"`
+	Name            string            `yaml:"name"`
+	Request         Request           `yaml:"request"`
+	Expect          Expect            `yaml:"expect"`
+	Capture         map[string]string `yaml:"capture,omitempty"`
+	CaptureOptional map[string]string `yaml:"capture_optional,omitempty"`
+	WhenCapture     string            `yaml:"when_capture,omitempty"`
+	Operation       string            `yaml:"operation_id,omitempty"`
+	Contract        *Contract         `yaml:"contract,omitempty"`
 }
 
 // Contract contains explicit, scenario-local corrections to the external contract.
@@ -47,7 +52,9 @@ type Contract struct {
 
 // ResponseContract describes permitted response schema overrides.
 type ResponseContract struct {
-	Overrides []ResponseTypeOverride `yaml:"overrides"`
+	Overrides    []ResponseTypeOverride `yaml:"overrides"`
+	StatusCodes  []int                  `yaml:"status_codes,omitempty"`
+	StatusReason string                 `yaml:"status_reason,omitempty"`
 }
 
 // ResponseTypeOverride permits declared runtime types at one exact JSON path.
@@ -67,7 +74,23 @@ type Request struct {
 
 // Expect contains explicit business assertions.
 type Expect struct {
-	Status int `yaml:"status"`
+	Status       int         `yaml:"status"`
+	BodyContains string      `yaml:"body_contains,omitempty"`
+	Body         *BodyExpect `yaml:"body,omitempty"`
+}
+
+// BodyExpect describes assertions against a JSON response body.
+type BodyExpect struct {
+	JSONPath map[string]JSONPathAssertion `yaml:"jsonpath,omitempty"`
+}
+
+// JSONPathAssertion describes one or more assertions for a JSON path.
+type JSONPathAssertion struct {
+	Equals   any    `yaml:"equals,omitempty"`
+	Contains string `yaml:"contains,omitempty"`
+	Matches  string `yaml:"matches,omitempty"`
+	Exists   *bool  `yaml:"exists,omitempty"`
+	IsNull   *bool  `yaml:"is_null,omitempty"`
 }
 
 // Report contains captured values and executed step names.
@@ -154,6 +177,16 @@ func (executor *Executor) Run(ctx context.Context, scenario Scenario) (Report, e
 	if shouldCleanup {
 		for position := len(scenario.Cleanup) - 1; position >= 0; position-- {
 			step := scenario.Cleanup[position]
+			if step.WhenCapture != "" {
+				if _, captured := report.Captures[step.WhenCapture]; !captured {
+					continue
+				}
+			}
+			if missingCaptureReference(step.Request.Path, report.Captures) ||
+				missingCaptureReference(step.Request.Body, report.Captures) ||
+				missingCaptureReferenceInHeaders(step.Request.Headers, report.Captures) {
+				continue
+			}
 			stepReport, appliedOverrides, err := executor.executeStep(ctx, step, report.Captures)
 			report.CleanupExecuted = append(report.CleanupExecuted, stepReport)
 			report.ContractOverrides = append(report.ContractOverrides, appliedOverrides...)
@@ -208,7 +241,51 @@ func (step Step) validate() error {
 	if step.Expect.Status < 100 || step.Expect.Status > 599 {
 		return errors.New("expect.status must be an HTTP status code")
 	}
+	if strings.TrimSpace(step.WhenCapture) != "" &&
+		!captureNamePattern.MatchString(step.WhenCapture) {
+		return errors.New("when_capture must be a capture name")
+	}
+	for name, jsonPath := range step.CaptureOptional {
+		if !captureNamePattern.MatchString(name) {
+			return fmt.Errorf("capture_optional contains invalid capture name %q", name)
+		}
+		if strings.TrimSpace(jsonPath) == "" {
+			return fmt.Errorf("capture_optional %q JSON path is required", name)
+		}
+	}
+	if step.Expect.Body != nil {
+		for jsonPath, assertion := range step.Expect.Body.JSONPath {
+			if !strings.HasPrefix(jsonPath, "$.") {
+				return fmt.Errorf("expect.body.jsonpath path %q must start with $.", jsonPath)
+			}
+			if assertion.Matches != "" {
+				if _, err := regexp.Compile(assertion.Matches); err != nil {
+					return fmt.Errorf("expect.body.jsonpath[%q] has invalid matches pattern: %w", jsonPath, err)
+				}
+			}
+			if assertion.Equals == nil &&
+				assertion.Contains == "" &&
+				assertion.Matches == "" &&
+				assertion.Exists == nil &&
+				assertion.IsNull == nil {
+				return fmt.Errorf("expect.body.jsonpath[%q] must declare an assertion", jsonPath)
+			}
+		}
+	}
 	if step.Contract != nil {
+		if len(step.Contract.Response.StatusCodes) > 0 && strings.TrimSpace(step.Contract.Response.StatusReason) == "" {
+			return errors.New("contract.response.status_reason is required when status_codes is declared")
+		}
+		seenStatusCodes := make(map[int]bool, len(step.Contract.Response.StatusCodes))
+		for _, statusCode := range step.Contract.Response.StatusCodes {
+			if statusCode < 100 || statusCode > 599 {
+				return fmt.Errorf("contract.response.status_codes contains invalid HTTP status %d", statusCode)
+			}
+			if seenStatusCodes[statusCode] {
+				return fmt.Errorf("contract.response.status_codes contains duplicate status %d", statusCode)
+			}
+			seenStatusCodes[statusCode] = true
+		}
 		seenPaths := make(map[string]bool, len(step.Contract.Response.Overrides))
 		for index, override := range step.Contract.Response.Overrides {
 			if !strings.HasPrefix(override.Path, "$.") {
@@ -300,28 +377,60 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 		Body:       io.NopCloser(bytes.NewReader(response.Body)),
 		Request:    contractRequest,
 	}
-	responseOverrides := responseTypeOverrides(step.Contract)
-	appliedPaths, err := executor.openAPI.ValidateResponseWithOverrides(contractRequest, contractResponse, responseOverrides)
-	if err != nil {
-		return step.Name, nil, fmt.Errorf("step %q: response contract: %w", step.Name, err)
+	statusCode := strconv.Itoa(response.StatusCode)
+	statusDocumented := contains(operation.ResponseCodes, statusCode)
+	statusAllowed := contractAllowsStatus(step.Contract, response.StatusCode)
+	appliedOverrides := make([]string, 0)
+	if statusAllowed && !statusDocumented {
+		appliedOverrides = append(appliedOverrides, step.Name+": HTTP "+statusCode+" ("+strings.TrimSpace(step.Contract.Response.StatusReason)+")")
 	}
-	appliedOverrides := make([]string, len(appliedPaths))
-	for position, path := range appliedPaths {
-		appliedOverrides[position] = step.Name + ": " + path
+	if statusDocumented {
+		responseOverrides := responseTypeOverrides(step.Contract)
+		appliedPaths, err := executor.openAPI.ValidateResponseWithOverrides(contractRequest, contractResponse, responseOverrides)
+		if err != nil {
+			return step.Name, nil, fmt.Errorf("step %q: response contract: %w", step.Name, err)
+		}
+		for _, path := range appliedPaths {
+			appliedOverrides = append(appliedOverrides, step.Name+": "+path)
+		}
+	} else if !statusAllowed {
+		return step.Name, appliedOverrides, fmt.Errorf("step %q: response status %d is not documented by OpenAPI", step.Name, response.StatusCode)
 	}
 
+	if strings.TrimSpace(step.Expect.BodyContains) != "" &&
+		!strings.Contains(string(response.Body), step.Expect.BodyContains) {
+		return step.Name, appliedOverrides, fmt.Errorf(
+			"step %q: response body does not contain %q",
+			step.Name,
+			step.Expect.BodyContains,
+		)
+	}
+	if step.Expect.Body != nil {
+		if err := validateJSONPathAssertions(response.Body, step.Expect.Body.JSONPath); err != nil {
+			return step.Name, appliedOverrides, fmt.Errorf("step %q: response body assertion: %w", step.Name, err)
+		}
+	}
+
+	captureFailures := make(map[string]error)
 	for name, jsonPath := range step.Capture {
 		value, err := jsonValue(response.Body, jsonPath)
 		if err != nil {
-			return step.Name, appliedOverrides, fmt.Errorf("step %q: capture %q failed", step.Name, name)
+			captureFailures[name] = err
+			continue
 		}
 		captures[name] = value
 	}
-	if !contains(operation.ResponseCodes, strconv.Itoa(response.StatusCode)) {
-		return step.Name, appliedOverrides, fmt.Errorf("step %q: response status %d is not documented by OpenAPI", step.Name, response.StatusCode)
+	for name, jsonPath := range step.CaptureOptional {
+		value, err := jsonValue(response.Body, jsonPath)
+		if err == nil {
+			captures[name] = value
+		}
 	}
 	if response.StatusCode != step.Expect.Status {
 		return step.Name, appliedOverrides, fmt.Errorf("step %q: response status %d, want %d", step.Name, response.StatusCode, step.Expect.Status)
+	}
+	for name := range captureFailures {
+		return step.Name, appliedOverrides, fmt.Errorf("step %q: capture %q failed", step.Name, name)
 	}
 	return step.Name, appliedOverrides, nil
 }
@@ -340,6 +449,37 @@ func responseTypeOverrides(contract *Contract) []apiflowopenapi.ResponseTypeOver
 	return overrides
 }
 
+func contractAllowsStatus(contract *Contract, statusCode int) bool {
+	if contract == nil {
+		return false
+	}
+	for _, allowedStatusCode := range contract.Response.StatusCodes {
+		if allowedStatusCode == statusCode {
+			return true
+		}
+	}
+	return false
+}
+
+func missingCaptureReference(value string, captures map[string]string) bool {
+	matches := captureReference.FindAllStringSubmatch(value, -1)
+	for _, match := range matches {
+		if _, ok := captures[match[1]]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func missingCaptureReferenceInHeaders(headers map[string]string, captures map[string]string) bool {
+	for _, value := range headers {
+		if missingCaptureReference(value, captures) {
+			return true
+		}
+	}
+	return false
+}
+
 func interpolate(value string, captures map[string]string) (string, error) {
 	missing := ""
 	resolved := captureReference.ReplaceAllStringFunc(value, func(reference string) string {
@@ -354,10 +494,136 @@ func interpolate(value string, captures map[string]string) (string, error) {
 	if missing != "" {
 		return "", fmt.Errorf("capture %q is not available", missing)
 	}
+
+	missingEnvironment := ""
+	resolved = environmentReference.ReplaceAllStringFunc(resolved, func(reference string) string {
+		matches := environmentReference.FindStringSubmatch(reference)
+		value, ok := os.LookupEnv(matches[1])
+		if !ok || strings.TrimSpace(value) == "" {
+			missingEnvironment = matches[1]
+			return reference
+		}
+		return value
+	})
+	if missingEnvironment != "" {
+		return "", fmt.Errorf("environment variable %q is not set", missingEnvironment)
+	}
 	return resolved, nil
 }
 
+func validateJSONPathAssertions(body []byte, assertions map[string]JSONPathAssertion) error {
+	var root any
+	if err := json.Unmarshal(body, &root); err != nil {
+		return errors.New("response body is not valid JSON")
+	}
+	for jsonPath, assertion := range assertions {
+		value, found, err := getJSONPath(root, jsonPath)
+		if err != nil {
+			return fmt.Errorf("%s: %w", jsonPath, err)
+		}
+		if assertion.Exists != nil {
+			if *assertion.Exists && !found {
+				return fmt.Errorf("%s must exist", jsonPath)
+			}
+			if !*assertion.Exists && found {
+				return fmt.Errorf("%s must not exist", jsonPath)
+			}
+		}
+		if !found {
+			if assertion.Equals != nil || assertion.Contains != "" ||
+				assertion.Matches != "" || assertion.IsNull != nil {
+				return fmt.Errorf("%s was not found", jsonPath)
+			}
+			continue
+		}
+		if assertion.Equals != nil {
+			actualJSON, err := json.Marshal(value)
+			if err != nil {
+				return fmt.Errorf("%s has an unsupported value", jsonPath)
+			}
+			expectedJSON, err := json.Marshal(assertion.Equals)
+			if err != nil {
+				return fmt.Errorf("%s has an unsupported expected value", jsonPath)
+			}
+			if !bytes.Equal(actualJSON, expectedJSON) {
+				return fmt.Errorf("%s expected %s, got %s", jsonPath, expectedJSON, actualJSON)
+			}
+		}
+		if assertion.Contains != "" {
+			text, ok := value.(string)
+			if !ok {
+				return fmt.Errorf("%s expected a string, got %T", jsonPath, value)
+			}
+			if !strings.Contains(text, assertion.Contains) {
+				return fmt.Errorf("%s expected to contain %q, got %q", jsonPath, assertion.Contains, text)
+			}
+		}
+		if assertion.Matches != "" {
+			text, ok := value.(string)
+			if !ok {
+				return fmt.Errorf("%s expected a string, got %T", jsonPath, value)
+			}
+			matched, err := regexp.MatchString(assertion.Matches, text)
+			if err != nil {
+				return fmt.Errorf("%s has invalid match pattern %q", jsonPath, assertion.Matches)
+			}
+			if !matched {
+				return fmt.Errorf("%s did not match %q, got %q", jsonPath, assertion.Matches, text)
+			}
+		}
+		if assertion.IsNull != nil {
+			isNull := value == nil
+			if *assertion.IsNull != isNull {
+				return fmt.Errorf("%s is_null=%t assertion failed", jsonPath, *assertion.IsNull)
+			}
+		}
+	}
+	return nil
+}
+
+func getJSONPath(root any, jsonPath string) (any, bool, error) {
+	current := root
+	path := strings.TrimPrefix(jsonPath, "$.")
+	if path == jsonPath {
+		path = strings.TrimPrefix(jsonPath, "$")
+	}
+	path = strings.Trim(path, ".")
+	if path == "" {
+		return current, true, nil
+	}
+	for _, segment := range strings.Split(path, ".") {
+		switch value := current.(type) {
+		case map[string]any:
+			var found bool
+			current, found = value[segment]
+			if !found {
+				return nil, false, nil
+			}
+		case []any:
+			position, err := strconv.Atoi(segment)
+			if err != nil || position < 0 || position >= len(value) {
+				return nil, false, nil
+			}
+			current = value[position]
+		default:
+			return nil, false, nil
+		}
+	}
+	return current, true, nil
+}
+
 func jsonValue(body []byte, path string) (string, error) {
+	if strings.HasPrefix(path, "$.") || path == "$" {
+		var root any
+		if err := json.Unmarshal(body, &root); err != nil {
+			return "", errors.New("response body is not valid JSON")
+		}
+		value, found, err := getJSONPath(root, path)
+		if err != nil || !found {
+			return "", errors.New("JSON path not found")
+		}
+		return scalarJSONValue(value)
+	}
 	var current any
 	if err := json.Unmarshal(body, &current); err != nil {
 		return "", errors.New("response body is not valid JSON")
@@ -381,7 +647,11 @@ func jsonValue(body []byte, path string) (string, error) {
 		}
 	}
 
-	switch value := current.(type) {
+	return scalarJSONValue(current)
+}
+
+func scalarJSONValue(value any) (string, error) {
+	switch value := value.(type) {
 	case string:
 		return value, nil
 	case float64:
