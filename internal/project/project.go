@@ -135,18 +135,38 @@ func (configuration Configuration) ProjectNames() []string {
 
 // ScenarioFiles discovers YAML scenarios in deterministic order.
 func (resolved Resolved) ScenarioFiles() ([]string, error) {
-	entries, err := os.ReadDir(resolved.Scenarios)
-	if err != nil {
-		return nil, fmt.Errorf("read scenarios directory: %w", err)
-	}
 	matches := make([]string, 0)
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	if containsGlob(resolved.Scenarios) {
+		paths, err := filepath.Glob(resolved.Scenarios)
+		if err != nil {
+			return nil, fmt.Errorf("discover scenarios: %w", err)
 		}
-		extension := strings.ToLower(filepath.Ext(entry.Name()))
-		if extension == ".yaml" || extension == ".yml" {
-			matches = append(matches, filepath.Join(resolved.Scenarios, entry.Name()))
+		for _, path := range paths {
+			info, err := os.Stat(path)
+			if err != nil {
+				return nil, fmt.Errorf("inspect scenario path: %w", err)
+			}
+			if info.IsDir() {
+				continue
+			}
+			extension := strings.ToLower(filepath.Ext(path))
+			if extension == ".yaml" || extension == ".yml" {
+				matches = append(matches, path)
+			}
+		}
+	} else {
+		entries, err := os.ReadDir(resolved.Scenarios)
+		if err != nil {
+			return nil, fmt.Errorf("read scenarios directory: %w", err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			extension := strings.ToLower(filepath.Ext(entry.Name()))
+			if extension == ".yaml" || extension == ".yml" {
+				matches = append(matches, filepath.Join(resolved.Scenarios, entry.Name()))
+			}
 		}
 	}
 	if len(matches) == 0 {
@@ -154,6 +174,10 @@ func (resolved Resolved) ScenarioFiles() ([]string, error) {
 	}
 	sort.Strings(matches)
 	return matches, nil
+}
+
+func containsGlob(path string) bool {
+	return strings.ContainsAny(path, "*?[")
 }
 
 func (configuration Configuration) path(value string) string {

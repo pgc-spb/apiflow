@@ -135,8 +135,8 @@ version: 1
 artifacts: artifacts
 projects:
   orders:
-    profiles: apiflow/profiles/orders-{env}.yaml
-    scenarios: apiflow/scenarios/orders
+    profiles: apiflow/orders/{env}.profile.yaml
+    scenarios: apiflow/orders/*.scenario.yaml
     fixtures: apiflow/generated/orders-{env}.yaml
 ```
 
@@ -151,7 +151,7 @@ apiflow test orders --env rec
 apiflow sync orders --env rec --check
 ```
 
-Project profiles are selected by replacing `{env}`. Scenarios are selected by their declared `profile`, so one scenario directory can contain workflows for several environments. JSON and JUnit report names are derived from each scenario filename.
+Project profiles are selected by replacing `{env}`. Scenarios can be discovered from either a directory or a file glob. They are then selected by their declared `profile`, so API-owned files can be kept together in one directory while scenarios remain distinguishable by filename. JSON and JUnit report names are derived from each scenario filename.
 
 Secrets must be supplied through environment variables or a GitHub Environment. Never commit a profile containing a literal client secret.
 

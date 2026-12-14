@@ -118,3 +118,60 @@ projects:
 		t.Fatalf("scenarios = %#v, want %#v", scenarios, wantScenarios)
 	}
 }
+
+func TestConfigurationDiscoverScenariosFromGlob(t *testing.T) {
+	root := t.TempDir()
+	for _, path := range []string{
+		"apiflow/orders/rec.profile.yaml",
+		"apiflow/orders/checkout.scenario.yaml",
+		"apiflow/orders/openapi.json",
+	} {
+		fullPath := filepath.Join(root, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(fullPath, []byte("test"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	configPath := filepath.Join(root, "apiflow.yaml")
+	if err := os.WriteFile(configPath, []byte(`
+version: 1
+projects:
+  orders:
+    profiles: apiflow/orders/{env}.profile.yaml
+    scenarios: apiflow/orders/*.scenario.yaml
+`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	configuration, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	profiles, err := configuration.ProfileFiles("orders")
+	if err != nil {
+		t.Fatalf("ProfileFiles: %v", err)
+	}
+	resolved, err := configuration.Resolve("orders", "rec")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	scenarios, err := resolved.ScenarioFiles()
+	if err != nil {
+		t.Fatalf("ScenarioFiles: %v", err)
+	}
+
+	wantProfiles := []string{
+		filepath.Join(root, "apiflow", "orders", "rec.profile.yaml"),
+	}
+	wantScenarios := []string{
+		filepath.Join(root, "apiflow", "orders", "checkout.scenario.yaml"),
+	}
+	if !reflect.DeepEqual(profiles, wantProfiles) {
+		t.Fatalf("profiles = %#v, want %#v", profiles, wantProfiles)
+	}
+	if !reflect.DeepEqual(scenarios, wantScenarios) {
+		t.Fatalf("scenarios = %#v, want %#v", scenarios, wantScenarios)
+	}
+}
