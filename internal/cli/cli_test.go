@@ -75,6 +75,40 @@ func TestRunInspectFetchesPublicOpenAPIDocumentWithoutToken(t *testing.T) {
 	}
 }
 
+func TestRunInspectReadsLocalOpenAPIFile(t *testing.T) {
+	root := t.TempDir()
+	specPath := filepath.Join(root, "openapi.json")
+	if err := os.WriteFile(specPath, []byte(liveDocument), 0o600); err != nil {
+		t.Fatalf("WriteFile spec: %v", err)
+	}
+	profilePath := filepath.Join(root, "profile.yaml")
+	if err := os.WriteFile(profilePath, []byte(`
+name: local
+api:
+  base_url: http://127.0.0.1:1/api/v1
+auth:
+  type: oauth2-client-credentials
+  token_url: http://127.0.0.1:1/token
+  client_id: client-id
+  client_secret: client-secret
+cleanup:
+  default: never
+`), 0o600); err != nil {
+		t.Fatalf("WriteFile profile: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"inspect", "--profile", profilePath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	for _, expected := range []string{"Third Party Test", "GET /resources/{id}", "getResource"} {
+		if !strings.Contains(stdout.String(), expected) {
+			t.Fatalf("stdout missing %q: %s", expected, stdout.String())
+		}
+	}
+}
+
 func TestRunInspectRetriesProtectedOpenAPIDocumentWithToken(t *testing.T) {
 	var tokenRequests, specRequests int
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -274,9 +308,107 @@ func TestRunProjectCheckValidatesProfilesAndScenariosOffline(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	for _, expected := range []string{"orders-rec", "orders-local", "workflow.yaml"} {
+	for _, expected := range []string{"orders-rec", "orders-local", "001-workflow.scenario.yaml"} {
 		if !strings.Contains(stdout.String(), expected) {
 			t.Fatalf("stdout missing %q: %s", expected, stdout.String())
+		}
+	}
+}
+
+func TestRunProjectCheckCompilesConventionalLocalOpenAPI(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	writeRootFile(t, root, "apiflow/orders/rec.profile.yaml", `
+name: orders-rec
+api:
+  base_url: http://127.0.0.1:1/api/v1
+auth:
+  type: oauth2-client-credentials
+  token_url: http://127.0.0.1:1/token
+  client_id: id
+  client_secret: secret
+cleanup:
+  default: never
+`)
+	writeRootFile(t, root, "apiflow/orders/openapi.json", liveDocument)
+	writeRootFile(t, root, "apiflow/orders/001-workflow.scenario.yaml", `
+name: workflow
+profile: orders-rec
+steps:
+  - name: read
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+`)
+	writeRootFile(t, root, "apiflow.yaml", `
+version: 1
+projects:
+  orders:
+    profiles: apiflow/orders/{env}.profile.yaml
+    scenarios: apiflow/orders/*.scenario.yaml
+`)
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"check"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "OpenAPI valid: openapi.json") {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestRunProjectCheckRejectsMissingConventionalOpenAPI(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	writeRootFile(t, root, "apiflow/orders/rec.profile.yaml", `
+name: orders-rec
+api:
+  base_url: http://127.0.0.1:1/api/v1
+auth:
+  type: oauth2-client-credentials
+  token_url: http://127.0.0.1:1/token
+  client_id: id
+  client_secret: secret
+cleanup:
+  default: never
+`)
+	writeRootFile(t, root, "apiflow/orders/001-workflow.scenario.yaml", `
+name: workflow
+profile: orders-rec
+steps:
+  - name: read
+    request: {method: GET, path: /resources/123}
+    expect: {status: 200}
+`)
+	writeRootFile(t, root, "apiflow.yaml", `
+version: 1
+projects:
+  orders:
+    profiles: apiflow/orders/{env}.profile.yaml
+    scenarios: apiflow/orders/*.scenario.yaml
+`)
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"check"}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "inspect OpenAPI file") {
+		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+	}
+}
+
+func TestFilterScenarioFilesAcceptsNumberedWorkflowName(t *testing.T) {
+	paths := []string{
+		filepath.Join("apiflow", "orders", "001-subscriptionLifecycle.scenario.yaml"),
+		filepath.Join("apiflow", "orders", "002-refund.scenario.yaml"),
+	}
+
+	for _, filter := range []string{
+		"001-subscriptionLifecycle",
+		"001-subscriptionLifecycle.scenario",
+		"001-subscriptionLifecycle.scenario.yaml",
+	} {
+		matches := filterScenarioFiles(paths, filter)
+		if len(matches) != 1 || matches[0] != paths[0] {
+			t.Fatalf("filter %q matched %#v", filter, matches)
 		}
 	}
 }
@@ -308,7 +440,7 @@ func TestRunProjectTestDiscoversScenarioAndAutomaticReports(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	for _, name := range []string{"workflow.json", "workflow.junit.xml"} {
+	for _, name := range []string{"001-workflow.json", "001-workflow.junit.xml"} {
 		path := filepath.Join(root, "artifacts", "orders", "rec", name)
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("report %s: %v", path, err)
@@ -317,7 +449,7 @@ func TestRunProjectTestDiscoversScenarioAndAutomaticReports(t *testing.T) {
 	if !strings.Contains(stdout.String(), "resource-smoke: ok") {
 		t.Fatalf("stdout = %q", stdout.String())
 	}
-	if _, err := os.Stat(filepath.Join(root, "artifacts", "orders", "rec", "local-workflow.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "artifacts", "orders", "rec", "002-localWorkflow.json")); !os.IsNotExist(err) {
 		t.Fatalf("scenario from another environment was executed: %v", err)
 	}
 }
@@ -413,7 +545,7 @@ auth:
   client_secret: ${ORDERS_CLIENT_SECRET}
 cleanup: {default: never}
 `)
-	writeRootFile(t, root, "apiflow/scenarios/orders/workflow.yaml", `
+	writeRootFile(t, root, "apiflow/scenarios/orders/001-workflow.scenario.yaml", `
 name: resource-smoke
 profile: orders-rec
 steps:
@@ -422,7 +554,7 @@ steps:
     request: {method: GET, path: /resources/123}
     expect: {status: 200}
 `)
-	writeRootFile(t, root, "apiflow/scenarios/orders/local-workflow.yaml", `
+	writeRootFile(t, root, "apiflow/scenarios/orders/002-localWorkflow.scenario.yaml", `
 name: local-resource-smoke
 profile: orders-local
 steps:

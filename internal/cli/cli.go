@@ -90,9 +90,23 @@ func runProjectCheck(arguments []string, stdout, stderr io.Writer) error {
 				return err
 			}
 			fmt.Fprintf(stdout, "profile valid: %s (%s)\n", value.Name, filepath.Base(profilePath))
+			if value.API.OpenAPIFile != "" {
+				source, err := loadOpenAPISource(context.Background(), value)
+				if err != nil {
+					return err
+				}
+				if _, err := apiflowopenapi.Compile(source); err != nil {
+					return fmt.Errorf("compile OpenAPI: %w", err)
+				}
+				fmt.Fprintf(stdout, "OpenAPI valid: %s\n", filepath.Base(value.API.OpenAPIFile))
+			}
 		}
 
-		resolved, err := configuration.Resolve(projectName, "check")
+		environment := ""
+		if configuration.RequiresEnvironment(projectName) {
+			environment = "check"
+		}
+		resolved, err := configuration.Resolve(projectName, environment)
 		if err != nil {
 			return err
 		}
@@ -177,7 +191,7 @@ func runProjectTest(arguments []string, stdout, stderr io.Writer) error {
 	}
 
 	for _, scenarioPath := range scenarios {
-		stem := strings.TrimSuffix(filepath.Base(scenarioPath), filepath.Ext(scenarioPath))
+		stem := scenarioStem(scenarioPath)
 		runArguments := []string{
 			"--profile", resolved.Profile,
 			"--scenario", scenarioPath,
@@ -236,33 +250,28 @@ func filterScenarioFiles(paths []string, filter string) []string {
 	filter = strings.TrimSpace(filter)
 	result := make([]string, 0, 1)
 	for _, path := range paths {
-		stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		if filepath.Base(path) == filter || stem == filter {
+		base := filepath.Base(path)
+		stem := strings.TrimSuffix(base, filepath.Ext(path))
+		workflowName := scenarioStem(path)
+		if base == filter || stem == filter || workflowName == filter {
 			result = append(result, path)
 		}
 	}
 	return result
 }
 
+func scenarioStem(path string) string {
+	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	return strings.TrimSuffix(stem, ".scenario")
+}
+
 func loadProfileForCheck(path string) (profile.Profile, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return profile.Profile{}, errors.New("open profile failed")
-	}
-	value, parseErr := profile.Parse(file, func(name string) (string, bool) {
+	return profile.LoadFileWithLookup(path, func(name string) (string, bool) {
 		if value, ok := os.LookupEnv(name); ok {
 			return value, true
 		}
 		return "offline-check-placeholder", true
 	})
-	closeErr := file.Close()
-	if parseErr != nil {
-		return profile.Profile{}, parseErr
-	}
-	if closeErr != nil {
-		return profile.Profile{}, errors.New("close profile failed")
-	}
-	return value, nil
 }
 
 func parseScenarioFile(path string) (scenario.Scenario, error) {
@@ -449,7 +458,7 @@ func runScenario(arguments []string, stdout, stderr io.Writer) error {
 		CleanupSteps:      runReport.CleanupExecuted,
 		CaptureKeys:       sortedKeys(runReport.Captures),
 		ContractOverrides: append([]string(nil), runReport.ContractOverrides...),
-		SpecSource:        value.API.OpenAPIURL,
+		SpecSource:        openAPISource(value),
 		SpecSourceSHA256:  specDigest,
 	}
 	if runErr != nil {
@@ -477,6 +486,33 @@ func loadProfileAndOpenAPI(ctx context.Context, profilePath string) (profile.Pro
 	if err != nil {
 		return profile.Profile{}, nil, "", err
 	}
+	source, err := loadOpenAPISource(ctx, value)
+	if err != nil {
+		return profile.Profile{}, nil, "", err
+	}
+	openAPI, err := apiflowopenapi.Compile(source)
+	if err != nil {
+		return profile.Profile{}, nil, "", fmt.Errorf("compile OpenAPI: %w", err)
+	}
+	digest := sha256.Sum256(source)
+	return value, openAPI, hex.EncodeToString(digest[:]), nil
+}
+
+func loadOpenAPISource(ctx context.Context, value profile.Profile) ([]byte, error) {
+	if value.API.OpenAPIFile != "" {
+		info, err := os.Stat(value.API.OpenAPIFile)
+		if err != nil {
+			return nil, fmt.Errorf("inspect OpenAPI file: %w", err)
+		}
+		if info.Size() > value.HTTP.ResponseBodyLimit {
+			return nil, errors.New("OpenAPI file exceeds response body limit")
+		}
+		source, err := os.ReadFile(value.API.OpenAPIFile)
+		if err != nil {
+			return nil, fmt.Errorf("read OpenAPI file: %w", err)
+		}
+		return source, nil
+	}
 	httpClient := newHTTPClient(value)
 	request := runner.Request{
 		Method: http.MethodGet,
@@ -488,25 +524,27 @@ func loadProfileAndOpenAPI(ctx context.Context, profilePath string) (profile.Pro
 	publicClient := runner.NewClient(httpClient, nil, value.HTTP.ResponseBodyLimit)
 	response, err := publicClient.Do(ctx, request)
 	if err != nil {
-		return profile.Profile{}, nil, "", fmt.Errorf("fetch OpenAPI: %w", err)
+		return nil, fmt.Errorf("fetch OpenAPI: %w", err)
 	}
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		tokenProvider := newTokenProvider(value, httpClient)
 		authenticatedClient := runner.NewClient(httpClient, tokenProvider, value.HTTP.ResponseBodyLimit)
 		response, err = authenticatedClient.Do(ctx, request)
 		if err != nil {
-			return profile.Profile{}, nil, "", fmt.Errorf("fetch OpenAPI with authentication: %w", err)
+			return nil, fmt.Errorf("fetch OpenAPI with authentication: %w", err)
 		}
 	}
 	if response.StatusCode != http.StatusOK {
-		return profile.Profile{}, nil, "", fmt.Errorf("fetch OpenAPI: status %d", response.StatusCode)
+		return nil, fmt.Errorf("fetch OpenAPI: status %d", response.StatusCode)
 	}
-	openAPI, err := apiflowopenapi.Compile(response.Body)
-	if err != nil {
-		return profile.Profile{}, nil, "", fmt.Errorf("compile OpenAPI: %w", err)
+	return response.Body, nil
+}
+
+func openAPISource(value profile.Profile) string {
+	if value.API.OpenAPIFile != "" {
+		return value.API.OpenAPIFile
 	}
-	digest := sha256.Sum256(response.Body)
-	return value, openAPI, hex.EncodeToString(digest[:]), nil
+	return value.API.OpenAPIURL
 }
 
 func writeRunReports(jsonPath, junitPath string, result reporting.Result) error {
@@ -568,8 +606,8 @@ func usage(writer io.Writer) {
 	fmt.Fprintln(writer, strings.Join([]string{
 		"Project commands:",
 		"  check",
-		"  test     <project> --env <environment> [--scenario <file-or-stem>]",
-		"  sync     <project> --env <environment> [--check]",
+		"  test     <project> [--env <environment>] [--scenario <file-or-stem>]",
+		"  sync     <project> [--env <environment>] [--check]",
 		"Low-level commands:",
 		"  validate --profile <path>",
 		"  inspect  --profile <path>",

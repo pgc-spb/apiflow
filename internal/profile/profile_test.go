@@ -1,6 +1,8 @@
 package profile
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -133,5 +135,78 @@ cleanup:
 				t.Fatalf("error = %v, want %q", err, test.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseDefaultsOpenAPIFileToConvention(t *testing.T) {
+	value, err := Parse(strings.NewReader(`
+name: test
+api:
+  base_url: https://api.example.test/v1
+auth:
+  type: oauth2-client-credentials
+  token_url: https://auth.example.test/token
+  client_id: id
+  client_secret: secret
+cleanup:
+  default: never
+`), func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if value.API.OpenAPIFile != "openapi.json" {
+		t.Fatalf("openapi file = %q", value.API.OpenAPIFile)
+	}
+}
+
+func TestParseRejectsOpenAPIURLAndFile(t *testing.T) {
+	_, err := Parse(strings.NewReader(`
+name: test
+api:
+  base_url: https://api.example.test/v1
+  openapi_url: https://api.example.test/openapi.json
+  openapi_file: openapi.json
+auth:
+  type: oauth2-client-credentials
+  token_url: https://auth.example.test/token
+  client_id: id
+  client_secret: secret
+cleanup:
+  default: never
+`), func(string) (string, bool) { return "", false })
+	if err == nil || !strings.Contains(err.Error(), "cannot declare both") {
+		t.Fatalf("error = %v, want mutually exclusive source error", err)
+	}
+}
+
+func TestLoadFileResolvesOpenAPIFileRelativeToProfile(t *testing.T) {
+	root := t.TempDir()
+	profilePath := filepath.Join(root, "profiles", "test.profile.yaml")
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(profilePath, []byte(`
+name: test
+api:
+  base_url: https://api.example.test/v1
+  openapi_file: ../openapi.json
+auth:
+  type: oauth2-client-credentials
+  token_url: https://auth.example.test/token
+  client_id: id
+  client_secret: secret
+cleanup:
+  default: never
+`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	value, err := LoadFile(profilePath)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	want := filepath.Join(root, "openapi.json")
+	if value.API.OpenAPIFile != want {
+		t.Fatalf("openapi file = %q, want %q", value.API.OpenAPIFile, want)
 	}
 }

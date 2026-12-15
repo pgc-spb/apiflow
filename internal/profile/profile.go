@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -41,8 +42,9 @@ type Profile struct {
 
 // API identifies the live service and its OpenAPI document.
 type API struct {
-	BaseURL    string
-	OpenAPIURL string
+	BaseURL     string
+	OpenAPIURL  string
+	OpenAPIFile string
 }
 
 // Auth configures OAuth2 client credentials.
@@ -64,8 +66,9 @@ type HTTP struct {
 type rawProfile struct {
 	Name string `yaml:"name"`
 	API  struct {
-		BaseURL    string `yaml:"base_url"`
-		OpenAPIURL string `yaml:"openapi_url"`
+		BaseURL     string `yaml:"base_url"`
+		OpenAPIURL  string `yaml:"openapi_url,omitempty"`
+		OpenAPIFile string `yaml:"openapi_file,omitempty"`
 	} `yaml:"api"`
 	Auth struct {
 		Type         string   `yaml:"type"`
@@ -86,13 +89,30 @@ type rawProfile struct {
 
 // LoadFile parses a profile from disk and resolves environment references.
 func LoadFile(path string) (Profile, error) {
+	return LoadFileWithLookup(path, os.LookupEnv)
+}
+
+// LoadFileWithLookup parses a profile and resolves paths relative to its file.
+func LoadFileWithLookup(path string, lookupEnv func(string) (string, bool)) (Profile, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return Profile{}, fmt.Errorf("open profile: %w", err)
 	}
 	defer file.Close()
 
-	return Parse(file, os.LookupEnv)
+	value, err := Parse(file, lookupEnv)
+	if err != nil {
+		return Profile{}, err
+	}
+	if value.API.OpenAPIFile != "" {
+		value.API.OpenAPIFile = filepath.Clean(filepath.Join(filepath.Dir(path), value.API.OpenAPIFile))
+		absolute, err := filepath.Abs(value.API.OpenAPIFile)
+		if err != nil {
+			return Profile{}, errors.New("resolve api.openapi_file failed")
+		}
+		value.API.OpenAPIFile = absolute
+	}
+	return value, nil
 }
 
 // Parse strictly decodes a profile and resolves ${VAR} references.
@@ -118,8 +138,9 @@ func Parse(reader io.Reader, lookupEnv func(string) (string, bool)) (Profile, er
 	profile := Profile{
 		Name: raw.Name,
 		API: API{
-			BaseURL:    raw.API.BaseURL,
-			OpenAPIURL: raw.API.OpenAPIURL,
+			BaseURL:     raw.API.BaseURL,
+			OpenAPIURL:  raw.API.OpenAPIURL,
+			OpenAPIFile: raw.API.OpenAPIFile,
 		},
 		Auth: Auth{
 			Type:         raw.Auth.Type,
@@ -144,6 +165,14 @@ func Parse(reader io.Reader, lookupEnv func(string) (string, bool)) (Profile, er
 		return Profile{}, err
 	}
 	profile.API.OpenAPIURL = resolved
+	resolved, err = resolveEnvironment(profile.API.OpenAPIFile, "api.openapi_file", lookupEnv)
+	if err != nil {
+		return Profile{}, err
+	}
+	profile.API.OpenAPIFile = resolved
+	if profile.API.OpenAPIURL == "" && profile.API.OpenAPIFile == "" {
+		profile.API.OpenAPIFile = "openapi.json"
+	}
 
 	resolved, err = resolveEnvironment(profile.Auth.TokenURL, "auth.token_url", lookupEnv)
 	if err != nil {
@@ -186,8 +215,13 @@ func (profile Profile) validate() error {
 	if err := validateURL(profile.API.BaseURL, "api.base_url"); err != nil {
 		return err
 	}
-	if err := validateURL(profile.API.OpenAPIURL, "api.openapi_url"); err != nil {
-		return err
+	if profile.API.OpenAPIURL != "" && profile.API.OpenAPIFile != "" {
+		return errors.New("api cannot declare both openapi_url and openapi_file")
+	}
+	if profile.API.OpenAPIURL != "" {
+		if err := validateURL(profile.API.OpenAPIURL, "api.openapi_url"); err != nil {
+			return err
+		}
 	}
 	if profile.Auth.Type != "oauth2-client-credentials" {
 		return errors.New("auth.type must be oauth2-client-credentials")

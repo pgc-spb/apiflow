@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -13,6 +14,8 @@ import (
 )
 
 const defaultArtifacts = "artifacts"
+
+var scenarioFileNamePattern = regexp.MustCompile(`^[0-9]{3}-[a-z][A-Za-z0-9]*\.scenario\.yaml$`)
 
 // Configuration describes API projects owned by a consumer repository.
 type Configuration struct {
@@ -76,8 +79,8 @@ func Load(path string) (Configuration, error) {
 		if strings.TrimSpace(name) == "" {
 			return Configuration{}, errors.New("project name cannot be empty")
 		}
-		if !strings.Contains(item.Profiles, "{env}") {
-			return Configuration{}, fmt.Errorf("project %q profiles must contain {env}", name)
+		if strings.TrimSpace(item.Profiles) == "" {
+			return Configuration{}, fmt.Errorf("project %q profiles are required", name)
 		}
 		if item.Scenarios == "" {
 			return Configuration{}, fmt.Errorf("project %q scenarios are required", name)
@@ -92,17 +95,31 @@ func (configuration Configuration) Resolve(projectName, environment string) (Res
 	if !ok {
 		return Resolved{}, fmt.Errorf("project %q is not defined", projectName)
 	}
-	if strings.TrimSpace(environment) == "" {
+	requiresEnvironment := strings.Contains(item.Profiles, "{env}")
+	if requiresEnvironment && strings.TrimSpace(environment) == "" {
 		return Resolved{}, errors.New("environment is required")
+	}
+	if !requiresEnvironment && strings.TrimSpace(environment) != "" {
+		return Resolved{}, fmt.Errorf("project %q uses a default profile and does not accept an environment", projectName)
 	}
 	profile := strings.ReplaceAll(item.Profiles, "{env}", environment)
 	fixtures := strings.ReplaceAll(item.Fixtures, "{env}", environment)
+	artifactPath := filepath.Join(configuration.Artifacts, projectName)
+	if environment != "" {
+		artifactPath = filepath.Join(artifactPath, environment)
+	}
 	return Resolved{
 		Profile:   configuration.path(profile),
 		Scenarios: configuration.path(item.Scenarios),
 		Fixtures:  configuration.path(fixtures),
-		Artifacts: configuration.path(filepath.Join(configuration.Artifacts, projectName, environment)),
+		Artifacts: configuration.path(artifactPath),
 	}, nil
+}
+
+// RequiresEnvironment reports whether profile selection depends on an environment.
+func (configuration Configuration) RequiresEnvironment(projectName string) bool {
+	item := configuration.Projects[projectName]
+	return strings.Contains(item.Profiles, "{env}")
 }
 
 // ProfileFiles discovers every environment profile for one project.
@@ -151,6 +168,9 @@ func (resolved Resolved) ScenarioFiles() ([]string, error) {
 			}
 			extension := strings.ToLower(filepath.Ext(path))
 			if extension == ".yaml" || extension == ".yml" {
+				if !scenarioFileNamePattern.MatchString(filepath.Base(path)) {
+					return nil, fmt.Errorf("scenario filename %q must match NNN-camelCase.scenario.yaml", filepath.Base(path))
+				}
 				matches = append(matches, path)
 			}
 		}
@@ -165,6 +185,9 @@ func (resolved Resolved) ScenarioFiles() ([]string, error) {
 			}
 			extension := strings.ToLower(filepath.Ext(entry.Name()))
 			if extension == ".yaml" || extension == ".yml" {
+				if !scenarioFileNamePattern.MatchString(entry.Name()) {
+					return nil, fmt.Errorf("scenario filename %q must match NNN-camelCase.scenario.yaml", entry.Name())
+				}
 				matches = append(matches, filepath.Join(resolved.Scenarios, entry.Name()))
 			}
 		}

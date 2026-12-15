@@ -104,8 +104,8 @@ Project commands:
 
 ```text
 apiflow check
-apiflow test <project> --env <environment>
-apiflow sync <project> --env <environment> --check
+apiflow test <project> [--env <environment>]
+apiflow sync <project> [--env <environment>] --check
 ```
 
 Low-level commands remain available when debugging a single file:
@@ -135,9 +135,9 @@ version: 1
 artifacts: artifacts
 projects:
   orders:
-    profiles: apiflow/orders/{env}.profile.yaml
+    profiles: apiflow/orders/profile.yaml
     scenarios: apiflow/orders/*.scenario.yaml
-    fixtures: apiflow/generated/orders-{env}.yaml
+    fixtures: apiflow/generated/orders.yaml
 ```
 
 Then run:
@@ -147,11 +147,15 @@ $env:ORDERS_CLIENT_ID = "target-api-client-id"
 $env:ORDERS_CLIENT_SECRET = "target-api-client-secret"
 
 apiflow check
-apiflow test orders --env rec
-apiflow sync orders --env rec --check
+apiflow test orders
+apiflow sync orders --check
 ```
 
-Project profiles are selected by replacing `{env}`. Scenarios can be discovered from either a directory or a file glob. They are then selected by their declared `profile`, so API-owned files can be kept together in one directory while scenarios remain distinguishable by filename. JSON and JUnit report names are derived from each scenario filename.
+Projects can point `profiles` at one default `profile.yaml`, or at a path containing `{env}` for multiple environments. `--env` is required only with an `{env}` profile path. Scenarios can be discovered from either a directory or a file glob. They are then selected by their declared `profile`, so API-owned files can be kept together in one directory while scenarios remain distinguishable by filename. Use `NNN-camelCase.scenario.yaml`: three digits followed by one camelCase word. JSON and JUnit report names are derived from each scenario filename.
+
+When neither source is declared, a profile uses the colocated `openapi.json`.
+Use `api.openapi_url` for a remote contract or `api.openapi_file` to override the
+conventional filename. File paths are resolved relative to the profile.
 
 Secrets must be supplied through environment variables or a GitHub Environment. Never commit a profile containing a literal client secret.
 
