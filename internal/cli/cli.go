@@ -475,10 +475,26 @@ func runScenario(arguments []string, stdout, stderr io.Writer) error {
 	}
 
 	fmt.Fprintf(stdout, "%s: ok (%d steps, %d cleanup steps)\n", workflow.Name, len(runReport.Executed), len(runReport.CleanupExecuted))
+	for _, step := range runReport.Executed {
+		fmt.Fprintf(stdout, "  step: %s\n", step)
+	}
+	for _, step := range runReport.CleanupExecuted {
+		fmt.Fprintf(stdout, "  cleanup: %s\n", step)
+	}
 	for _, key := range result.CaptureKeys {
-		fmt.Fprintf(stdout, "captured: %s\n", key)
+		fmt.Fprintf(stdout, "  captured: %s=%s\n", key, displayCaptureValue(key, runReport.Captures[key]))
 	}
 	return nil
+}
+
+func displayCaptureValue(key, value string) string {
+	normalized := strings.ToLower(key)
+	for _, marker := range []string{"token", "secret", "password", "authorization", "cookie", "api_key", "apikey"} {
+		if strings.Contains(normalized, marker) {
+			return "[REDACTED]"
+		}
+	}
+	return value
 }
 
 func loadProfileAndOpenAPI(ctx context.Context, profilePath string) (profile.Profile, *apiflowopenapi.Index, string, error) {

@@ -34,6 +34,52 @@ steps: []
 	}
 }
 
+func TestParseAcceptsRootResponseTypeOverride(t *testing.T) {
+	_, err := Parse(strings.NewReader(`
+name: root-response
+profile: rec
+steps:
+  - name: list
+    request:
+      method: GET
+      path: /resources
+    expect:
+      status: 200
+    contract:
+      response:
+        overrides:
+          - path: $
+            types: [array]
+            reason: live API returns a collection
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+}
+
+func TestParseAcceptsRequestTypeOverride(t *testing.T) {
+	_, err := Parse(strings.NewReader(`
+name: request-override
+profile: rec
+steps:
+  - name: create
+    request:
+      method: POST
+      path: /resources
+    expect:
+      status: 200
+    contract:
+      request:
+        overrides:
+          - path: $.items.0.details
+            types: [object]
+            reason: the OpenAPI oneOf is ambiguous
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+}
+
 func TestExecutorCapturesValuesAndRunsCleanupInReverse(t *testing.T) {
 	workflow, err := Parse(strings.NewReader(`
 name: subscription-crud

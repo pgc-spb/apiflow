@@ -185,8 +185,19 @@ steps:
 	if apiRequests != 1 {
 		t.Fatalf("API requests = %d", apiRequests)
 	}
-	if !strings.Contains(stdout.String(), "resource-smoke: ok") || !strings.Contains(stdout.String(), "captured: state") {
+	if !strings.Contains(stdout.String(), "resource-smoke: ok") ||
+		!strings.Contains(stdout.String(), "step: read-resource") ||
+		!strings.Contains(stdout.String(), "captured: state=ready") {
 		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestDisplayCaptureValueRedactsSensitiveNames(t *testing.T) {
+	if value := displayCaptureValue("access_token", "secret-value"); value != "[REDACTED]" {
+		t.Fatalf("value = %q, want redaction", value)
+	}
+	if value := displayCaptureValue("subscription_id", "SUB-123"); value != "SUB-123" {
+		t.Fatalf("value = %q, want visible business identifier", value)
 	}
 }
 

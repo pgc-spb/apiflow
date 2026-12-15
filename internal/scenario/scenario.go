@@ -47,7 +47,13 @@ type Step struct {
 
 // Contract contains explicit, scenario-local corrections to the external contract.
 type Contract struct {
+	Request  RequestContract  `yaml:"request,omitempty"`
 	Response ResponseContract `yaml:"response"`
+}
+
+// RequestContract describes permitted request schema overrides.
+type RequestContract struct {
+	Overrides []ResponseTypeOverride `yaml:"overrides"`
 }
 
 // ResponseContract describes permitted response schema overrides.
@@ -273,6 +279,27 @@ func (step Step) validate() error {
 		}
 	}
 	if step.Contract != nil {
+		seenRequestPaths := make(map[string]bool, len(step.Contract.Request.Overrides))
+		for index, override := range step.Contract.Request.Overrides {
+			if override.Path != "$" && !strings.HasPrefix(override.Path, "$.") {
+				return fmt.Errorf("contract.request.overrides[%d].path must be $ or start with $.", index)
+			}
+			if seenRequestPaths[override.Path] {
+				return fmt.Errorf("contract.request.overrides contains duplicate path %q", override.Path)
+			}
+			seenRequestPaths[override.Path] = true
+			if len(override.Types) == 0 {
+				return fmt.Errorf("contract.request.overrides[%d].types must not be empty", index)
+			}
+			for _, typeName := range override.Types {
+				if !allowedOverrideType(typeName) {
+					return fmt.Errorf("contract.request.overrides[%d] uses unsupported type %q", index, typeName)
+				}
+			}
+			if strings.TrimSpace(override.Reason) == "" {
+				return fmt.Errorf("contract.request.overrides[%d].reason is required", index)
+			}
+		}
 		if len(step.Contract.Response.StatusCodes) > 0 && strings.TrimSpace(step.Contract.Response.StatusReason) == "" {
 			return errors.New("contract.response.status_reason is required when status_codes is declared")
 		}
@@ -288,8 +315,8 @@ func (step Step) validate() error {
 		}
 		seenPaths := make(map[string]bool, len(step.Contract.Response.Overrides))
 		for index, override := range step.Contract.Response.Overrides {
-			if !strings.HasPrefix(override.Path, "$.") {
-				return fmt.Errorf("contract.response.overrides[%d].path must start with $.", index)
+			if override.Path != "$" && !strings.HasPrefix(override.Path, "$.") {
+				return fmt.Errorf("contract.response.overrides[%d].path must be $ or start with $.", index)
 			}
 			if seenPaths[override.Path] {
 				return fmt.Errorf("contract.response.overrides contains duplicate path %q", override.Path)
@@ -357,8 +384,23 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 	if operation.RequiresAuthorizationHeader && contractRequest.Header.Get("Authorization") == "" {
 		contractRequest.Header.Set("Authorization", "Bearer apiflow-managed")
 	}
-	if err := executor.openAPI.ValidateRequest(contractRequest); err != nil {
+	appliedOverrides := make([]string, 0)
+	var requestOverrides []apiflowopenapi.ResponseTypeOverride
+	if step.Contract != nil {
+		requestOverrides = make([]apiflowopenapi.ResponseTypeOverride, 0, len(step.Contract.Request.Overrides))
+		for _, override := range step.Contract.Request.Overrides {
+			requestOverrides = append(requestOverrides, apiflowopenapi.ResponseTypeOverride{
+				Path:  override.Path,
+				Types: override.Types,
+			})
+		}
+	}
+	appliedRequestPaths, err := executor.openAPI.ValidateRequestWithOverrides(contractRequest, requestOverrides)
+	if err != nil {
 		return step.Name, nil, fmt.Errorf("step %q: request contract: %w", step.Name, err)
+	}
+	for _, path := range appliedRequestPaths {
+		appliedOverrides = append(appliedOverrides, step.Name+": request "+path)
 	}
 
 	response, err := executor.httpClient.Do(ctx, runner.Request{
@@ -368,7 +410,7 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 		Body:    []byte(body),
 	})
 	if err != nil {
-		return step.Name, nil, fmt.Errorf("step %q: HTTP execution failed", step.Name)
+		return step.Name, nil, fmt.Errorf("step %q: HTTP execution failed: %w", step.Name, err)
 	}
 
 	contractResponse := &http.Response{
@@ -380,7 +422,6 @@ func (executor *Executor) executeStep(ctx context.Context, step Step, captures m
 	statusCode := strconv.Itoa(response.StatusCode)
 	statusDocumented := contains(operation.ResponseCodes, statusCode)
 	statusAllowed := contractAllowsStatus(step.Contract, response.StatusCode)
-	appliedOverrides := make([]string, 0)
 	if statusAllowed && !statusDocumented {
 		appliedOverrides = append(appliedOverrides, step.Name+": HTTP "+statusCode+" ("+strings.TrimSpace(step.Contract.Response.StatusReason)+")")
 	}

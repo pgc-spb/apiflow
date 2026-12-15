@@ -38,10 +38,17 @@ Run only one scenario while iterating:
 .\scripts\apiflow-local.ps1 test -Scenario 001-subscriptionLifecycle -ApiFlow $ApiFlow
 ```
 
+The default output lists completed steps, cleanup steps, and captured values.
+Captures whose names suggest a secret, token, cookie, authorization value, or
+password are redacted. Request bodies, OAuth tokens, and complete responses are
+not printed.
+
 Fetch and cache a token without printing it:
 
 ```powershell
 .\scripts\apiflow-local.ps1 token
 ```
 
-`.apiflow.local.env` and `.local/` are ignored. Never commit them.
+The consumer repository uses one shared local OAuth account and one token cache
+for all non-production APIs. `.apiflow.local.env` and `.local/` are ignored.
+Never commit them.

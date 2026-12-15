@@ -3,11 +3,14 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"syscall"
 )
 
 const defaultResponseBodyLimit = 4 * 1024 * 1024
@@ -84,7 +87,7 @@ func (client *Client) Do(ctx context.Context, operation Request) (*Response, err
 
 	httpResponse, err := client.httpClient.Do(request)
 	if err != nil {
-		return nil, errors.New("execute HTTP request: network failure")
+		return nil, describeNetworkError(err)
 	}
 	defer httpResponse.Body.Close()
 
@@ -101,4 +104,33 @@ func (client *Client) Do(ctx context.Context, operation Request) (*Response, err
 		Header:     httpResponse.Header.Clone(),
 		Body:       body,
 	}, nil
+}
+
+func describeNetworkError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("execute HTTP request: timeout")
+	}
+	var dnsError *net.DNSError
+	if errors.As(err, &dnsError) {
+		if dnsError.Name != "" {
+			return fmt.Errorf("execute HTTP request: DNS lookup failed for %s", dnsError.Name)
+		}
+		return errors.New("execute HTTP request: DNS lookup failed")
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthority) {
+		return errors.New("execute HTTP request: TLS certificate is not trusted")
+	}
+	var hostnameError x509.HostnameError
+	if errors.As(err, &hostnameError) {
+		return errors.New("execute HTTP request: TLS certificate hostname mismatch")
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return errors.New("execute HTTP request: connection refused")
+	}
+	var operationError *net.OpError
+	if errors.As(err, &operationError) && operationError.Timeout() {
+		return errors.New("execute HTTP request: timeout")
+	}
+	return errors.New("execute HTTP request: network failure")
 }

@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,18 +244,40 @@ func (index *Index) ValidationURL(actualURL, operationPath string) string {
 
 // ValidateRequest checks parameters and request bodies against the OpenAPI model.
 func (index *Index) ValidateRequest(request *http.Request) error {
+	_, err := index.ValidateRequestWithOverrides(request, nil)
+	return err
+}
+
+// ValidateRequestWithOverrides validates a request while allowing explicit runtime types at exact body paths.
+func (index *Index) ValidateRequestWithOverrides(request *http.Request, overrides []ResponseTypeOverride) ([]string, error) {
 	if index.validator == nil {
-		return errors.New("OpenAPI request validator is not configured")
+		return nil, errors.New("OpenAPI request validator is not configured")
+	}
+	var runtimeBody any
+	if len(overrides) > 0 && request.Body != nil {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, errors.New("read request for contract overrides failed")
+		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
+		request.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(body)), nil
+		}
+		if err := json.Unmarshal(body, &runtimeBody); err != nil {
+			return nil, errors.New("request contract override requires a JSON body")
+		}
 	}
 	valid, validationErrors := index.validator.ValidateHttpRequestSync(request)
 	if valid {
-		return nil
+		return nil, nil
 	}
 	validationErrors = index.filterOverriddenParameterErrors(request, validationErrors)
+	filtered, applied := filterResponseOverrideErrors(runtimeBody, validationErrors, overrides)
+	validationErrors = filtered
 	if len(validationErrors) == 0 {
-		return nil
+		return applied, nil
 	}
-	return formatValidationErrors(validationErrors, "request")
+	return applied, formatValidationErrors(validationErrors, "request")
 }
 
 func (index *Index) filterOverriddenParameterErrors(request *http.Request, validationErrors []*validatorErrors.ValidationError) []*validatorErrors.ValidationError {
@@ -446,6 +469,19 @@ func overrideAllowsRuntimeValue(runtimeBody any, path string, overrides []Respon
 }
 
 func normalizeJSONPath(path string) string {
+	if strings.Contains(path, "[") {
+		parts := strings.Builder{}
+		for _, character := range path {
+			switch character {
+			case '[':
+				parts.WriteByte('.')
+			case ']':
+			default:
+				parts.WriteRune(character)
+			}
+		}
+		path = parts.String()
+	}
 	if path == "$" || strings.HasPrefix(path, "$.") {
 		return path
 	}

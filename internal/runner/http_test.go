@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -110,5 +111,12 @@ func TestClientRejectsInvalidRequest(t *testing.T) {
 	_, err := client.Do(context.Background(), Request{URL: ""})
 	if err == nil || !strings.Contains(err.Error(), "URL") {
 		t.Fatalf("error = %v, want URL validation", err)
+	}
+}
+
+func TestDescribeNetworkErrorReportsDNSHost(t *testing.T) {
+	err := describeNetworkError(&net.DNSError{Err: "no such host", Name: "api.example.test"})
+	if !strings.Contains(err.Error(), "DNS lookup failed for api.example.test") {
+		t.Fatalf("error = %v, want DNS host", err)
 	}
 }
