@@ -14,7 +14,7 @@ go build -o "$env:TEMP\apiflow-local.exe" ./cmd/apiflow
 $ApiFlow = "$env:TEMP\apiflow-local.exe"
 Push-Location C:\path\to\spb-eu-api-tests
 
-& $ApiFlow check
+.\scripts\apiflow-local.ps1 check -ApiFlow $ApiFlow
 
 Pop-Location
 ```
@@ -27,19 +27,21 @@ The consumer repository can keep contracts, profiles, and scenarios together. Bu
 $ApiFlow = "$env:TEMP\apiflow-local.exe"
 Push-Location C:\path\to\spb-eu-api-tests
 
-$env:THIRD_PARTY_CORE_API_HOST = "recex-bapi.spb.eu"
-$env:THIRD_PARTY_CORE_CLIENT_ID = "<client-id>"
-$env:THIRD_PARTY_CORE_CLIENT_SECRET = "<client-secret>"
-$env:THIRD_PARTY_CORE_CALLER_CLIENT_ID = "<10-digit-random-caller-client-id>"
-$env:THIRD_PARTY_CORE_TEST_DATE = (Get-Date).ToString("yyyy-MM-dd")
-
-& $ApiFlow test third-party-core
+Copy-Item .apiflow.local.env.example .apiflow.local.env
+# Fill .apiflow.local.env with the shared local OAuth credentials.
+.\scripts\apiflow-local.ps1 test -ApiFlow $ApiFlow
 ```
 
 Run only one scenario while iterating:
 
 ```powershell
-& $ApiFlow test third-party-core --scenario 001-subscriptionLifecycle
+.\scripts\apiflow-local.ps1 test -Scenario 001-subscriptionLifecycle -ApiFlow $ApiFlow
 ```
 
-Secrets must stay in the local shell or a secret manager, never in YAML.
+Fetch and cache a token without printing it:
+
+```powershell
+.\scripts\apiflow-local.ps1 token
+```
+
+`.apiflow.local.env` and `.local/` are ignored. Never commit them.
